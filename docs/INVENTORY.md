@@ -195,7 +195,8 @@ Tracking issue: #29.
   the editor with autosave — owner-tested 2026-11-20, merged to `master`
   2026-11-21 (#37): `docs/manifests/2026-11-10-blueprints-editor.md`
 - 💭 S4–S6: the AI read and write API behind tokens minted on the page
-  (decided 2026-11-20), and revisions. Next, now that S1–S3 have merged.
+  (decided 2026-11-20), and revisions. Planned and approved:
+  `docs/manifests/2026-11-28-blueprints-ai-api.md` (#31).
 
 ## Infrastructure
 
