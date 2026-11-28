@@ -617,6 +617,34 @@
     return '';
   }
 
+  // ── "Did this plan change elsewhere?" ──────────────────────────────────────
+  // The open tab asks the server for the plan's rev now and then (the poll in
+  // blueprint-app.js), which is how it notices an AI's write. The two rules
+  // that keep the poll from tripping over the tab's own save live here, pure,
+  // so they can be tested without a browser.
+  //
+  // `s` is the tab's state: { visible, gone, paused, inFlight, polling, dirty,
+  // rev }.
+
+  // Whether to ask now. Never while the tab's own save is in the air: that
+  // save is about to move the rev itself, and its answer already says whether
+  // someone else got there first.
+  function mayPoll(s) {
+    return !!s.visible && !s.gone && !s.paused && !s.inFlight && !s.polling;
+  }
+
+  // What an answer means, given the rev the tab had when it asked:
+  //   ''       nothing to say
+  //   'clean'  a newer rev, and this tab had nothing unsaved: nothing is lost
+  //   'lost'   a newer rev, and this tab holds edits it can no longer save
+  // A save that left or landed while the question was in the air makes the
+  // answer worthless: the "newer" rev may be this tab's own.
+  function pollVerdict(s, askedAt, answer) {
+    if (s.gone || s.paused || s.inFlight || s.rev !== askedAt) return '';
+    if (typeof answer !== 'number' || !(answer > s.rev)) return '';
+    return s.dirty ? 'lost' : 'clean';
+  }
+
   // ── A load test ────────────────────────────────────────────────────────────
   // A deterministic plan of `count` machines and `wireCount` wires on a grid,
   // for the spike's "drags smoothly" check. Every machine has two outputs and
@@ -671,7 +699,7 @@
     nearestPort: nearestPort, nodesInRect: nodesInRect,
     readingOrder: readingOrder, nearestInDirection: nearestInDirection, portList: portList,
     clone: clone, moveNodes: moveNodes, addNode: addNode, addWiredNode: addWiredNode, removeNodes: removeNodes, removeWire: removeWire,
-    connect: connect, stressDoc: stressDoc,
+    connect: connect, stressDoc: stressDoc, mayPoll: mayPoll, pollVerdict: pollVerdict,
   };
 
   if (typeof module !== 'undefined' && module.exports) module.exports = api;

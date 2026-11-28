@@ -42,6 +42,12 @@ use std::sync::Arc;
 
 const PAGE: &str = "/blueprints/tokens";
 
+/// What another repo's `CLAUDE.md` needs to tell Claude Code about these
+/// routes. One committed file, shown on the panel as it is, so the text the
+/// owner pastes is text the repo reviewed. It names the variable a token goes
+/// in and never holds one.
+const SNIPPET: &str = include_str!("../../docs/design/blueprint-planner/claude-md-snippet.md");
+
 #[derive(Template)]
 #[template(path = "blueprint/tokens.html")]
 struct TokensTemplate {
@@ -54,6 +60,8 @@ struct TokensTemplate {
     /// Set only in the answer to a mint: the one time the token is shown.
     minted: Option<MintedView>,
     error: &'static str,
+    /// [`SNIPPET`], for the "paste this into the other repo" block.
+    snippet: &'static str,
 }
 
 struct PlanOption {
@@ -161,6 +169,7 @@ async fn page(
                 .collect(),
             minted,
             error,
+            snippet: SNIPPET,
         }
         .render()
         .unwrap(),
@@ -433,6 +442,59 @@ mod tests {
             .fetch_one(pool)
             .await
             .unwrap()
+    }
+
+    /// The snippet for another repo's CLAUDE.md is on the panel, whole, and
+    /// covers what the plan says it must.
+    #[tokio::test]
+    async fn test_the_panel_shows_the_claude_md_snippet_and_it_covers_its_six_points() {
+        let w = world().await;
+        let a = get_with(&w.app, PAGE, &[("cookie", OWNER)]).await;
+        assert_eq!(a.status, StatusCode::OK);
+        // Askama escapes it, so compare what a browser would show.
+        let at = a
+            .body
+            .find(r#"id="bp-snippet""#)
+            .expect("the snippet block");
+        let block = &a.body[at..at + a.body[at..].find("</pre>").unwrap()];
+        let shown = block[block.find('>').unwrap() + 1..]
+            .replace("&#60;", "<")
+            .replace("&#62;", ">")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&#34;", "\"")
+            .replace("&quot;", "\"")
+            .replace("&#39;", "'")
+            .replace("&#38;", "&")
+            .replace("&amp;", "&");
+        assert_eq!(shown, SNIPPET);
+        assert!(a.body.contains(r#"data-bp-copy="bp-snippet""#));
+
+        for (point, words) in [
+            ("the env var holding the token", "BLUEPRINTS_TOKEN"),
+            ("read the outline first", "Read the outline first"),
+            ("fetch the JSON only to edit", "Fetch the JSON only to edit"),
+            ("PUT with If-Match", "`If-Match: <the ETag>`"),
+            (
+                "on a 412, re-fetch and redo",
+                "Fetch the JSON again and redo your edit",
+            ),
+            ("names, not indexes", "Names, not indexes"),
+            ("a rename changes the URL", "A rename changes the URL"),
+        ] {
+            assert!(SNIPPET.contains(words), "the snippet lost: {point}");
+        }
+        // It tells an AI where the token goes, and holds none itself.
+        assert!(SNIPPET.contains("Authorization: Bearer"));
+        assert!(!SNIPPET.contains("bp_"));
+        assert!(!SNIPPET.contains("?token"));
+
+        // Nobody but the owner is shown it.
+        for cookie in [ADMIN, MEMBER] {
+            let a = get_with(&w.app, PAGE, &[("cookie", cookie)]).await;
+            assert_eq!(a.status, StatusCode::NOT_FOUND);
+            assert!(!a.body.contains("BLUEPRINTS_TOKEN"));
+        }
     }
 
     #[tokio::test]

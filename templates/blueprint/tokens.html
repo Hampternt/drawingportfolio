@@ -41,7 +41,7 @@
     </div>
     <div class="bp-mint__foot">
       <button type="submit" class="hm-btn hm-btn--primary">Mint token</button>
-      <span class="bp-form__hint">The token is shown once, on the next page. Only its hash is kept.</span>
+      <span class="bp-form__hint">The token is shown once, on the next page. Only its hash is kept. The AI routes are rate limited at nginx.</span>
     </div>
     {% if !error.is_empty() %}<p class="bp-form__error" id="bp-mint-error" role="alert">{{ error }}</p>{% endif %}
   </form>
@@ -60,9 +60,18 @@
   </div>
   {% endif %}
 
-  {# S5 slot: the CLAUDE.md snippet for other repos goes here, between the
-     minted token and the list. One committed file, shown with include_str!
-     (plan: docs/manifests/2026-11-28-blueprints-ai-api.md). #}
+  {# What the other repo's CLAUDE.md needs, to paste as it is. The text is
+     one committed file (docs/design/blueprint-planner/claude-md-snippet.md),
+     so what the page shows is what the repo reviewed. It holds no token:
+     only the name of the variable the token goes in. #}
+  <section class="bp-snippet" aria-labelledby="bp-snippet-title">
+    <div class="bp-snippet__head">
+      <h2 class="bp-tokens__h2" id="bp-snippet-title">For the other repo’s CLAUDE.md</h2>
+      <button type="button" class="hm-btn hm-btn--sm hm-btn--secondary" data-bp-copy="bp-snippet">Copy snippet</button>
+    </div>
+    <p class="bp-panel__text">Paste this into the repo Claude Code works in, with its project and plan names filled in, and put the token in that repo’s <span class="bp-tokens__mono">.env</span> as <span class="bp-tokens__mono">BLUEPRINTS_TOKEN</span>.</p>
+    <pre class="bp-snippet__text" id="bp-snippet" tabindex="0">{{ snippet }}</pre>
+  </section>
 
   <section class="bp-toklist" aria-labelledby="bp-toklist-title">
     <h2 class="bp-tokens__h2" id="bp-toklist-title">Tokens</h2>

@@ -406,6 +406,35 @@ function canvasMeasure(name, n, doc) {
   eq(g2.graphs.main.wires, [['a.out', 'b.in'], ['c.out', 'a.in']], 'both wired');
 }
 
+// ── The poll that notices a change made elsewhere ───────────────────────────
+// The two rules blueprint-app.js's poll() runs on. They are what keeps the
+// owner from being shown "changed elsewhere" for their own save.
+{
+  const idle = { visible: true, gone: false, paused: false, inFlight: false, polling: false, dirty: false, rev: 14 };
+  const but = (o) => Object.assign({}, idle, o);
+
+  ok(M.mayPoll(idle), 'a visible, idle tab asks');
+  ok(M.mayPoll(but({ dirty: true })), 'unsent edits do not stop it asking');
+  ok(!M.mayPoll(but({ inFlight: true })), 'it never asks while its own save is in flight');
+  ok(!M.mayPoll(but({ visible: false })), 'nor while hidden');
+  ok(!M.mayPoll(but({ polling: true })), 'nor while a question is already out');
+  ok(!M.mayPoll(but({ paused: true })), 'nor once the banner is up');
+  ok(!M.mayPoll(but({ gone: true })), 'nor after teardown');
+
+  eq(M.pollVerdict(idle, 14, 15), 'clean', 'a newer rev with nothing unsaved loses nothing');
+  eq(M.pollVerdict(but({ dirty: true }), 14, 15), 'lost', 'a newer rev over unsent edits loses them');
+  eq(M.pollVerdict(idle, 14, 14), '', 'the same rev is no news');
+  eq(M.pollVerdict(idle, 14, 13), '', 'an older rev is no news');
+  // The races with the tab's own save: asked at 14, then a save went out.
+  eq(M.pollVerdict(but({ inFlight: true }), 14, 15), '', 'an answer that arrives mid-save is thrown away');
+  eq(M.pollVerdict(but({ rev: 15 }), 14, 15), '', 'so is one overtaken by a save that already landed');
+  eq(M.pollVerdict(but({ rev: 15 }), 14, 16), '', 'even if it names a rev newer still: the next poll will say');
+  eq(M.pollVerdict(but({ paused: true }), 14, 15), '', 'nothing after the banner is up');
+  eq(M.pollVerdict(but({ gone: true }), 14, 15), '', 'nothing after teardown');
+  eq(M.pollVerdict(idle, 14, undefined), '', 'an answer with no rev is no news');
+  eq(M.pollVerdict(idle, 14, '15'), '', 'nor one whose rev is not a number');
+}
+
 // ── Node sizes, against the fixture the server is pinned to as well ─────────
 // On an AI's write the server places the nodes the AI added, using its own
 // copy of this arithmetic (node_size in src/blueprint_doc.rs). Both run the

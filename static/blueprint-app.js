@@ -54,6 +54,10 @@
     // goes out as If-Match on every save.
     var rev = Number(rootEl.dataset.rev) || 0;
     var saveUrl = rootEl.dataset.save || '', outlineUrl = rootEl.dataset.outline || '';
+    // Where this tab asks whether the plan changed elsewhere. Only an editing
+    // tab asks: the demo and a read-only view have nothing to protect.
+    var revUrl = editable ? (rootEl.dataset.revUrl || '') : '';
+    var polling = false, pollTimer = 0;
     var saveEl = rootEl.querySelector('#bp-save'), saveTextEl = rootEl.querySelector('#bp-save-text');
     var emptyEl = rootEl.querySelector('#bp-empty');
     var dirty = false, inFlight = false, saveTimer = 0, failures = 0, paused = false;
@@ -740,7 +744,7 @@
           return;
         }
         dirty = true;
-        if (res.status === 412) { pause(j && j.rev); wake(true); return; }
+        if (res.status === 412) { pause(j && j.rev, j && j.by, 'refused'); wake(true); return; }
         if (res.status === 400 || res.status === 413) {
           setSave('failed', 'not saved: ' + ((j && j.errors && j.errors[0]) || 'the server refused the plan'));
           wake(true);
@@ -784,28 +788,73 @@
       if (a && a !== viewport && rootEl.contains(a) && (a.tagName === 'INPUT' || a.tagName === 'TEXTAREA')) a.blur();
     }
 
-    // A 412: someone (the AI, another tab) saved first. This tab stops editing
-    // and saving; the banner's one action is Reload.
-    function pause(current) {
+    // Someone (the AI, another tab) saved this plan first. This tab stops
+    // editing and saving; the banner's one action is Reload. `how` is what it
+    // cost this tab:
+    //   'refused'  its save came back 412
+    //   'lost'     the poll found a newer rev while edits were still unsent
+    //   'clean'    the poll found a newer rev and nothing here was unsaved
+    // `by` names who saved it, when the server says (the history, slice S6).
+    function pause(current, by, how) {
       paused = true;
       editable = false;
       clearTimeout(saveTimer);
+      clearInterval(pollTimer);
       if (gone) return;
       if (pop) pop.close(true);
-      setSave('failed', 'not saved · editing paused');
+      var clean = how === 'clean';
+      setSave(clean ? 'pending' : 'failed', clean ? 'out of date · editing paused' : 'not saved · editing paused');
       var banner = rootEl.querySelector('#bp-banner');
       if (banner) {
         var detail = rootEl.querySelector('#bp-banner-detail');
         if (detail && current) {
-          detail.textContent = 'Rev ' + current + ' was saved somewhere else, after this tab loaded rev ' + rev
-            + '. Your last change was refused, so this tab has stopped saving. Reloading discards what it had not saved.';
+          var cost = clean ? 'This tab had nothing unsaved, so nothing is lost. Reload to see the new version.'
+            : how === 'lost' ? 'This tab has changes it can no longer save, so it has stopped saving. Reloading discards them.'
+              : 'Your last change was refused, so this tab has stopped saving. Reloading discards what it had not saved.';
+          detail.textContent = 'Rev ' + current + ' was saved ' + (by ? 'by ' + by : 'somewhere else')
+            + ', after this tab loaded rev ' + rev + '. ' + cost;
         }
         banner.hidden = false;
       }
       viewport.classList.add('is-paused');
       if (insp) insp.refresh();
-      announce('This plan changed elsewhere. Editing is paused; reload to continue.');
+      announce(clean ? 'This plan changed elsewhere. Nothing here was unsaved; reload to see it.'
+        : 'This plan changed elsewhere. Editing is paused; reload to continue.');
     }
+
+    // ── Noticing a change made elsewhere ─────────────────────────────────────
+    // An AI's write reaches this tab only if the tab asks. It asks when it
+    // gets focus, when it becomes visible, and every 15 s while it is visible
+    // (the callers are at the bottom of this file and the timer below).
+    //
+    // The rules are M.mayPoll and M.pollVerdict. In short: never ask while a
+    // save of this tab's own is in the air, and throw away an answer if one
+    // left or landed while the question was out, because the "newer" rev may
+    // then be this tab's own. Without that the owner would get the banner for
+    // their own edit.
+    function pollState() {
+      return {
+        visible: document.visibilityState === 'visible',
+        gone: gone, paused: paused, inFlight: inFlight, polling: polling, dirty: dirty, rev: rev,
+      };
+    }
+
+    function poll() {
+      if (!revUrl || !M.mayPoll(pollState())) return;
+      polling = true;
+      var askedAt = rev;
+      fetch(revUrl, { credentials: 'same-origin', cache: 'no-store' }).then(function (res) {
+        // Signed out, or the plan is gone: nothing a banner could put right.
+        // The next save says so in the save indicator.
+        return res.ok && !res.redirected ? res.json() : null;
+      }).then(function (j) {
+        polling = false;
+        if (!j) return;
+        var verdict = M.pollVerdict(pollState(), askedAt, j.rev);
+        if (verdict) pause(j.rev, j.by, verdict);
+      }).catch(function () { polling = false; });
+    }
+    if (revUrl) pollTimer = setInterval(poll, 15000);
 
     // The outline beside the canvas is the server's rendering, so it is
     // fetched again after each save rather than drawn a second time here.
@@ -926,7 +975,9 @@
         flush();
         gone = true;
         clearTimeout(saveTimer);
+        clearInterval(pollTimer);
       },
+      poll: poll,
       unsaved: unsaved,
       settle: settle,
       flush: flush,
@@ -964,6 +1015,10 @@
       BP.app.destroy();
       BP.app = null;
     });
+    // The tab is looked at again: ask whether the plan changed meanwhile.
+    // poll() itself refuses when the tab is hidden or a save is in the air.
+    window.addEventListener('focus', function () { if (BP.app) BP.app.poll(); });
+    document.addEventListener('visibilitychange', function () { if (BP.app) BP.app.poll(); });
     // A full navigation (the address bar, a reload, a link htmx does not
     // boost): send what is not saved, and ask first while it is unanswered.
     window.addEventListener('pagehide', function () { if (BP.app) BP.app.flush(); });
