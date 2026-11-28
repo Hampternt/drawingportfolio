@@ -12,8 +12,9 @@
 // e.g. `db::connect(...)` or `routes::feed::router()`.
 mod assets; // Cache-busting version string for /static/ asset URLs
 mod blueprint_doc; // Blueprints: a plan document's validation, counts and outline
+mod blueprint_token; // Blueprints: minting and hashing the tokens an AI authenticates with
 mod db; // All database queries (SQLite via sqlx)
-mod middleware; // Extractors: AuthSession, RequireAdmin, OptionalAdmin, LocalhostOnly
+mod middleware; // Extractors: AuthSession, RequireAdmin, OptionalAdmin, BlueprintToken, LocalhostOnly
 mod models; // Plain data structs that mirror database rows
 mod pin; // Name + PIN credentials: Argon2 hashing, validation, lockout limits
 mod routes; // One sub-module per feature area (hub, feed, admin, auth, nutrition, tasks, sorting)
@@ -150,6 +151,8 @@ async fn main() {
         .merge(routes::sorting::router()) // GET /sorting, POST/DELETE /api/sorting/...
         .merge(routes::users::router()) // GET /admin/users (owner), /fitness/account
         .merge(routes::blueprint::router()) // GET /blueprints (demo for visitors, projects for the owner)
+        .merge(routes::blueprint_tokens::router()) // GET/POST /blueprints/tokens (owner only): mint and revoke AI tokens
+        .merge(routes::blueprint_ai::router()) // GET /api/blueprints/ai/... (bearer token only, never a cookie)
         .nest_service("/drinks", drinks) // party drink tracker (drinkinggame crate)
         // Serve files from the `static/` directory on disk at the /static URL prefix.
         // Unlike templates (compiled into the binary), these are read from disk at runtime.

@@ -1,9 +1,11 @@
 use crate::models::{
-    AuthChallengeState, BlueprintNameOutcome, BlueprintPlan, BlueprintPlanSummary,
-    BlueprintProject, BlueprintSaveOutcome, Collection, CollectionWithCount, CreateCollectionError,
-    DrawingTaskWithImage, FoodItem, MealEntryWithFood, NewSortingAction, PasskeyCredential, Post,
-    PostCounts, PostFilter, Session, SortingAction, SortingSession, SortingSessionSummary,
-    TagWithCount, Targets, TaskImage, UserId, Viewer, Visibility,
+    AuthChallengeState, BlueprintNameOutcome, BlueprintNamedPlan, BlueprintPlan,
+    BlueprintPlanSummary, BlueprintProject, BlueprintReachedPlan, BlueprintSaveOutcome,
+    BlueprintTokenAuth, BlueprintTokenRow, Collection, CollectionWithCount, CreateCollectionError,
+    DrawingTaskWithImage, FoodItem, MealEntryWithFood, NewSortingAction, PasskeyCredential,
+    PlanReach, Post, PostCounts, PostFilter, Session, SortingAction, SortingSession,
+    SortingSessionSummary, TagWithCount, Targets, TaskImage, TokenScope, UserId, Viewer,
+    Visibility,
 };
 use sqlx::{
     sqlite::{SqliteConnectOptions, SqlitePoolOptions},
@@ -214,6 +216,13 @@ pub async fn run_migrations(pool: &DbPool) {
         .execute(pool)
         .await
         .expect("failed to run blueprints migration");
+
+    // Migration 026: the tokens an AI reads and edits plans with. One more
+    // CREATE ... IF NOT EXISTS table.
+    sqlx::query(include_str!("../migrations/026_blueprint_tokens.sql"))
+        .execute(pool)
+        .await
+        .expect("failed to run blueprint tokens migration");
 }
 
 /// Whether `table` currently has a column named `column`.
@@ -2963,6 +2972,248 @@ pub async fn save_blueprint_plan(
             BlueprintSaveOutcome::Missing
         }
     }
+}
+
+// ── Blueprints: AI tokens (migration 026) ──────────────────────────────────
+//
+// A token is stored as its SHA-256 only, and looked up by that hash. The
+// functions here never see the token itself; `crate::blueprint_token` mints
+// and hashes it.
+
+/// Stores a newly minted token. `None` if the token is scoped to a plan that
+/// is not this user's: that check is part of the INSERT, so a hand-made form
+/// cannot scope a token to an id it guessed.
+pub async fn create_blueprint_token(
+    pool: &DbPool,
+    user: UserId,
+    label: &str,
+    prefix: &str,
+    token_hash: &str,
+    scope: TokenScope,
+    reach: PlanReach,
+) -> Option<i64> {
+    let uid = user.get();
+    let scope = scope.as_str();
+    let plan_id = reach.only();
+    sqlx::query_scalar!(
+        r#"INSERT INTO blueprint_tokens (user_id, label, prefix, token_hash, scope, plan_id)
+           SELECT ?, ?, ?, ?, ?, ?
+           WHERE ? IS NULL OR EXISTS (
+               SELECT 1 FROM blueprint_plans pl
+               JOIN blueprint_projects p ON p.id = pl.project_id
+               WHERE pl.id = ? AND p.user_id = ?)
+           RETURNING id as "id!""#,
+        uid,
+        label,
+        prefix,
+        token_hash,
+        scope,
+        plan_id,
+        plan_id,
+        plan_id,
+        uid
+    )
+    .fetch_optional(pool)
+    .await
+    .unwrap_or_else(|e| {
+        tracing::error!("create_blueprint_token: {e}");
+        None
+    })
+}
+
+/// This user's tokens for the panel: live ones first, newest first. A token
+/// scoped to one plan carries that plan's names, or none if the plan is gone.
+pub async fn list_blueprint_tokens(pool: &DbPool, user: UserId) -> Vec<BlueprintTokenRow> {
+    let uid = user.get();
+    sqlx::query!(
+        r#"SELECT t.id as "id!", t.label as "label!", t.prefix as "prefix!",
+                  t.scope as "scope!", t.plan_id as "plan_id?",
+                  t.created_at as "created_at!", t.last_used_at as "last_used_at?",
+                  t.revoked_at as "revoked_at?",
+                  p.name as "project_name?", pl.name as "plan_name?"
+           FROM blueprint_tokens t
+           LEFT JOIN blueprint_plans pl ON pl.id = t.plan_id
+           LEFT JOIN blueprint_projects p ON p.id = pl.project_id AND p.user_id = t.user_id
+           WHERE t.user_id = ?
+           ORDER BY (t.revoked_at IS NOT NULL), t.id DESC"#,
+        uid
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default()
+    .into_iter()
+    .map(|r| BlueprintTokenRow {
+        id: r.id,
+        label: r.label,
+        prefix: r.prefix,
+        scope: TokenScope::from_row(&r.scope),
+        plan_id: r.plan_id,
+        plan_name: r
+            .project_name
+            .zip(r.plan_name)
+            .map(|(project, plan)| format!("{project} / {plan}")),
+        created_at: r.created_at,
+        last_used_at: r.last_used_at,
+        revoked_at: r.revoked_at,
+    })
+    .collect()
+}
+
+/// Revokes one of this user's tokens. The row is kept, so the panel can still
+/// name it. `false` only if there is no such token for this user; revoking
+/// twice keeps the first time.
+pub async fn revoke_blueprint_token(pool: &DbPool, id: i64, user: UserId) -> bool {
+    let uid = user.get();
+    sqlx::query!(
+        "UPDATE blueprint_tokens
+         SET revoked_at = COALESCE(revoked_at, datetime('now'))
+         WHERE id = ? AND user_id = ?",
+        id,
+        uid
+    )
+    .execute(pool)
+    .await
+    .map(|r| r.rows_affected() > 0)
+    .unwrap_or(false)
+}
+
+/// Looks a token up by its hash and marks it used, in one statement.
+///
+/// `Some` only for a token that is not revoked **and whose user is still the
+/// owner**: the `is_owner` check is in the same `WHERE`, so a token cannot
+/// outlive its owner's flag, and there is no gap between "is it live?" and
+/// "then it was used". A revoke that lands first leaves nothing to match.
+pub async fn use_blueprint_token(pool: &DbPool, token_hash: &str) -> Option<BlueprintTokenAuth> {
+    sqlx::query!(
+        r#"UPDATE blueprint_tokens
+           SET last_used_at = datetime('now')
+           WHERE token_hash = ? AND revoked_at IS NULL
+             AND user_id IN (SELECT id FROM users WHERE is_owner = 1)
+           RETURNING id as "id!", user_id as "user_id!", label as "label!",
+                     scope as "scope!", plan_id as "plan_id?""#,
+        token_hash
+    )
+    .fetch_optional(pool)
+    .await
+    .unwrap_or_else(|e| {
+        tracing::error!("use_blueprint_token: {e}");
+        None
+    })
+    .map(|r| BlueprintTokenAuth {
+        id: r.id,
+        user_id: r.user_id,
+        label: r.label,
+        scope: TokenScope::from_row(&r.scope),
+        reach: PlanReach::from_row(r.plan_id),
+    })
+}
+
+// ── Blueprints: what the AI routes read ────────────────────────────────────
+//
+// The AI addresses projects and plans by name. Each function takes the
+// owner's id *and* the token's reach, and both are in the WHERE: a plan the
+// token does not reach is not returned, exactly like one that does not exist.
+
+/// Every plan this reach covers, across the user's projects, by project name
+/// then plan name. No payloads: this is the index.
+pub async fn list_blueprint_plans_reached(
+    pool: &DbPool,
+    user: UserId,
+    reach: PlanReach,
+) -> Vec<BlueprintReachedPlan> {
+    let uid = user.get();
+    let only = reach.only();
+    sqlx::query!(
+        r#"SELECT p.name as "project!", pl.name as "name!", pl.rev as "rev!"
+           FROM blueprint_plans pl
+           JOIN blueprint_projects p ON p.id = pl.project_id
+           WHERE p.user_id = ? AND (? IS NULL OR pl.id = ?)
+           ORDER BY p.name, pl.name"#,
+        uid,
+        only,
+        only
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default()
+    .into_iter()
+    .map(|r| BlueprintReachedPlan {
+        project: r.project,
+        name: r.name,
+        rev: r.rev,
+    })
+    .collect()
+}
+
+/// The plans of the project with this name that the reach covers, payloads
+/// and all, by plan name: the project's outline.
+pub async fn list_blueprint_plans_by_name(
+    pool: &DbPool,
+    user: UserId,
+    project: &str,
+    reach: PlanReach,
+) -> Vec<BlueprintNamedPlan> {
+    let uid = user.get();
+    let only = reach.only();
+    sqlx::query!(
+        r#"SELECT pl.project_id as "project_id!", pl.id as "plan_id!", pl.name as "name!",
+                  pl.payload as "payload!", pl.rev as "rev!"
+           FROM blueprint_plans pl
+           JOIN blueprint_projects p ON p.id = pl.project_id
+           WHERE p.user_id = ? AND p.name = ? AND (? IS NULL OR pl.id = ?)
+           ORDER BY pl.name"#,
+        uid,
+        project,
+        only,
+        only
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default()
+    .into_iter()
+    .map(|r| BlueprintNamedPlan {
+        project_id: r.project_id,
+        plan_id: r.plan_id,
+        name: r.name,
+        payload: r.payload,
+        rev: r.rev,
+    })
+    .collect()
+}
+
+/// One plan by its project's name and its own, if the reach covers it.
+pub async fn get_blueprint_plan_by_name(
+    pool: &DbPool,
+    user: UserId,
+    project: &str,
+    plan: &str,
+    reach: PlanReach,
+) -> Option<BlueprintNamedPlan> {
+    let uid = user.get();
+    let only = reach.only();
+    sqlx::query!(
+        r#"SELECT pl.project_id as "project_id!", pl.id as "plan_id!", pl.name as "name!",
+                  pl.payload as "payload!", pl.rev as "rev!"
+           FROM blueprint_plans pl
+           JOIN blueprint_projects p ON p.id = pl.project_id
+           WHERE p.user_id = ? AND p.name = ? AND pl.name = ? AND (? IS NULL OR pl.id = ?)"#,
+        uid,
+        project,
+        plan,
+        only,
+        only
+    )
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten()
+    .map(|r| BlueprintNamedPlan {
+        project_id: r.project_id,
+        plan_id: r.plan_id,
+        name: r.name,
+        payload: r.payload,
+        rev: r.rev,
+    })
 }
 
 #[cfg(test)]
@@ -5821,5 +6072,175 @@ mod tests {
         let left = list_blueprint_plans(&pool, OWNER).await;
         assert_eq!(left.iter().map(|p| p.id).collect::<Vec<_>>(), [kept]);
         assert!(!delete_blueprint_project(&pool, a, OWNER).await, "twice");
+    }
+
+    // ── Blueprint tokens ────────────────────────────────────────────────────
+
+    async fn bp_token(pool: &DbPool, user: UserId, hash: &str, reach: PlanReach) -> Option<i64> {
+        create_blueprint_token(
+            pool,
+            user,
+            "label",
+            "bp_abcde",
+            hash,
+            TokenScope::Read,
+            reach,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn test_blueprint_token_lookup_is_by_hash_and_only_while_live() {
+        let pool = test_pool().await;
+        let id = bp_token(&pool, OWNER, "hash-one", PlanReach::All)
+            .await
+            .unwrap();
+        let found = use_blueprint_token(&pool, "hash-one").await.unwrap();
+        assert_eq!((found.id, found.user_id), (id, OWNER.get()));
+        assert_eq!(found.scope, TokenScope::Read);
+        assert_eq!(found.reach, PlanReach::All);
+        assert!(use_blueprint_token(&pool, "hash-two").await.is_none());
+        assert!(use_blueprint_token(&pool, "").await.is_none());
+
+        assert!(revoke_blueprint_token(&pool, id, OWNER).await);
+        assert!(use_blueprint_token(&pool, "hash-one").await.is_none());
+        // The row is kept, and a second revoke keeps the first time.
+        let first = list_blueprint_tokens(&pool, OWNER).await[0]
+            .revoked_at
+            .clone();
+        assert!(first.is_some());
+        assert!(revoke_blueprint_token(&pool, id, OWNER).await);
+        assert_eq!(
+            list_blueprint_tokens(&pool, OWNER).await[0].revoked_at,
+            first
+        );
+    }
+
+    /// Two tokens can never share a hash: the lookup would not know whose
+    /// scope to apply.
+    #[tokio::test]
+    async fn test_blueprint_token_hashes_are_unique() {
+        let pool = test_pool().await;
+        assert!(bp_token(&pool, OWNER, "same", PlanReach::All)
+            .await
+            .is_some());
+        assert!(bp_token(&pool, OWNER, "same", PlanReach::All)
+            .await
+            .is_none());
+        assert_eq!(list_blueprint_tokens(&pool, OWNER).await.len(), 1);
+    }
+
+    /// A token can be scoped only to a plan of the user minting it. The check
+    /// is in the INSERT, so a guessed plan id stores nothing.
+    #[tokio::test]
+    async fn test_blueprint_token_can_only_be_scoped_to_your_own_plan() {
+        let pool = test_pool().await;
+        let alex = UserId(create_user(&pool, "alex", "hash").await.unwrap());
+        let p = bp_project(&pool, "site", OWNER).await;
+        let plan = bp_plan(&pool, p, "flow", OWNER).await;
+
+        assert!(bp_token(&pool, OWNER, "mine", PlanReach::Only(plan))
+            .await
+            .is_some());
+        assert!(bp_token(&pool, alex, "theirs", PlanReach::Only(plan))
+            .await
+            .is_none());
+        assert!(bp_token(&pool, OWNER, "nothing", PlanReach::Only(999))
+            .await
+            .is_none());
+        assert!(list_blueprint_tokens(&pool, alex).await.is_empty());
+        let mine = list_blueprint_tokens(&pool, OWNER).await;
+        assert_eq!(mine.len(), 1);
+        assert_eq!(mine[0].plan_name.as_deref(), Some("site / flow"));
+    }
+
+    #[tokio::test]
+    async fn test_blueprint_tokens_are_listed_and_revoked_only_by_their_user() {
+        let pool = test_pool().await;
+        let alex = UserId(create_user(&pool, "alex", "hash").await.unwrap());
+        let id = bp_token(&pool, OWNER, "mine", PlanReach::All)
+            .await
+            .unwrap();
+        assert!(list_blueprint_tokens(&pool, alex).await.is_empty());
+        assert!(!revoke_blueprint_token(&pool, id, alex).await);
+        assert!(list_blueprint_tokens(&pool, OWNER).await[0]
+            .revoked_at
+            .is_none());
+        assert!(use_blueprint_token(&pool, "mine").await.is_some());
+    }
+
+    /// The by-name reads take the user and the reach, and both bind: another
+    /// user's names find nothing, and `Only` finds its one plan and no other.
+    #[tokio::test]
+    async fn test_blueprint_reads_by_name_are_scoped_by_user_and_reach() {
+        let pool = test_pool().await;
+        let alex = UserId(create_user(&pool, "alex", "hash").await.unwrap());
+        let p = bp_project(&pool, "site", OWNER).await;
+        let flow = bp_plan(&pool, p, "flow", OWNER).await;
+        let notes = bp_plan(&pool, p, "notes", OWNER).await;
+        let all = PlanReach::All;
+        let only = PlanReach::Only(notes);
+
+        // Positive controls: the owner, reaching everything.
+        let got = get_blueprint_plan_by_name(&pool, OWNER, "site", "flow", all)
+            .await
+            .unwrap();
+        assert_eq!((got.project_id, got.plan_id, got.rev), (p, flow, 1));
+        let names = |plans: Vec<BlueprintNamedPlan>| {
+            plans.into_iter().map(|pl| pl.name).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names(list_blueprint_plans_by_name(&pool, OWNER, "site", all).await),
+            ["flow", "notes"]
+        );
+        assert_eq!(
+            list_blueprint_plans_reached(&pool, OWNER, all).await.len(),
+            2
+        );
+
+        // One plan only.
+        assert!(
+            get_blueprint_plan_by_name(&pool, OWNER, "site", "flow", only)
+                .await
+                .is_none()
+        );
+        assert!(
+            get_blueprint_plan_by_name(&pool, OWNER, "site", "notes", only)
+                .await
+                .is_some()
+        );
+        assert_eq!(
+            names(list_blueprint_plans_by_name(&pool, OWNER, "site", only).await),
+            ["notes"]
+        );
+        let reached = list_blueprint_plans_reached(&pool, OWNER, only).await;
+        assert_eq!(reached.len(), 1);
+        assert_eq!(
+            (reached[0].project.as_str(), reached[0].name.as_str()),
+            ("site", "notes")
+        );
+
+        // Another user, same names, either reach.
+        for reach in [all, only] {
+            assert!(
+                get_blueprint_plan_by_name(&pool, alex, "site", "notes", reach)
+                    .await
+                    .is_none()
+            );
+            assert!(list_blueprint_plans_by_name(&pool, alex, "site", reach)
+                .await
+                .is_empty());
+            assert!(list_blueprint_plans_reached(&pool, alex, reach)
+                .await
+                .is_empty());
+        }
+
+        // A plan under the wrong project's name.
+        bp_project(&pool, "other", OWNER).await;
+        assert!(
+            get_blueprint_plan_by_name(&pool, OWNER, "other", "flow", all)
+                .await
+                .is_none()
+        );
     }
 }

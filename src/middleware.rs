@@ -1,12 +1,13 @@
 use crate::{
-    db,
-    models::{Session, UserId},
+    blueprint_token, db,
+    models::{PlanReach, Session, TokenScope, UserId},
     AppState,
 };
 use axum::{
     extract::{ConnectInfo, FromRequestParts},
-    http::{request::Parts, StatusCode},
+    http::{header, request::Parts, StatusCode},
     response::{IntoResponse, Redirect},
+    Json,
 };
 use std::{net::SocketAddr, sync::Arc};
 
@@ -239,6 +240,88 @@ impl FromRequestParts<Arc<AppState>> for OptionalOwner {
     }
 }
 
+/// Extractor: requires a live Blueprints AI token in `Authorization: Bearer`.
+///
+/// This is the only gate on `/api/blueprints/ai/…`, and it is a different
+/// kind of credential from everything above, kept apart in both directions:
+///
+/// - **It reads the `Authorization` header and nothing else.** It never looks
+///   at a cookie, so the owner's session alone gets `401` here. A browser
+///   sends cookies on its own, to any request a page can cause; a bearer
+///   header has to be put there on purpose.
+/// - **No session extractor accepts a token.** They read the cookie only, so
+///   a token never opens a page.
+///
+/// Every refusal is the same `401`: no header, a scheme other than `Bearer`,
+/// something that is not token-shaped, a token nobody minted, a revoked one,
+/// one whose user is no longer the owner. The answer is decided here, before
+/// any handler looks a plan up, so it says nothing about what exists.
+///
+/// It carries what the token may do. `owner` scopes every query, as
+/// [`RequireOwner`]'s id does, and `reach` narrows it to one plan when the
+/// token was minted for one. A successful lookup marks the token used.
+///
+/// Nothing here logs the header or the token. A refusal logs that it
+/// happened, and nothing the request sent.
+pub struct BlueprintToken {
+    /// The token's row id: who wrote, for the revision history.
+    #[allow(dead_code)] // read by the AI's write and its revision (slices S5 and S6)
+    pub id: i64,
+    pub label: String,
+    pub scope: TokenScope,
+    pub reach: PlanReach,
+    pub owner: UserId,
+}
+
+/// The one answer to every request without a live token.
+fn token_refused() -> axum::response::Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        [(header::WWW_AUTHENTICATE, "Bearer")],
+        Json(serde_json::json!({
+            "errors": ["send a live Blueprints token as Authorization: Bearer bp_…"]
+        })),
+    )
+        .into_response()
+}
+
+/// The token an `Authorization: Bearer <token>` header carries, if it is
+/// shaped like one. The scheme's case does not matter (RFC 9110); everything
+/// about the token does.
+fn bearer_token(parts: &Parts) -> Option<&str> {
+    let value = parts.headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    let (scheme, token) = value.split_once(' ')?;
+    (scheme.eq_ignore_ascii_case("bearer") && blueprint_token::is_well_formed(token))
+        .then_some(token)
+}
+
+impl FromRequestParts<Arc<AppState>> for BlueprintToken {
+    type Rejection = axum::response::Response;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &Arc<AppState>,
+    ) -> Result<Self, Self::Rejection> {
+        let Some(token) = bearer_token(parts) else {
+            tracing::warn!("refused an AI request with no bearer token");
+            return Err(token_refused());
+        };
+        match db::use_blueprint_token(&state.pool, &blueprint_token::hash(token)).await {
+            Some(t) => Ok(BlueprintToken {
+                id: t.id,
+                label: t.label,
+                scope: t.scope,
+                reach: t.reach,
+                owner: UserId(t.user_id),
+            }),
+            None => {
+                tracing::warn!("refused an AI request with an unknown or revoked token");
+                Err(token_refused())
+            }
+        }
+    }
+}
+
 pub fn extract_session_cookie(parts: &Parts) -> Option<String> {
     let cookies = parts.headers.get("cookie")?.to_str().ok()?;
     for cookie in cookies.split(';') {
@@ -325,6 +408,18 @@ mod tests {
                 }),
             )
             .route("/local", get(|_: LocalhostOnly| async { "ok" }))
+            .route(
+                "/ai",
+                get(|t: BlueprintToken| async move {
+                    format!(
+                        "{} {} {:?} owner {}",
+                        t.label,
+                        t.scope.as_str(),
+                        t.reach,
+                        t.owner.get()
+                    )
+                }),
+            )
             .with_state(state);
         (router, pool)
     }
@@ -418,6 +513,253 @@ mod tests {
                 .unwrap();
             assert_eq!(String::from_utf8_lossy(&body), want, "{cookie:?}");
         }
+    }
+
+    // ── BlueprintToken ──────────────────────────────────────────────────────
+
+    /// Mints a token for the owner straight into the table, as the panel's
+    /// handler does, and returns the token and its row id.
+    async fn minted(
+        pool: &crate::db::DbPool,
+        label: &str,
+        scope: TokenScope,
+        reach: PlanReach,
+    ) -> (String, i64) {
+        let owner = UserId(crate::db::get_owner_user_id(pool).await.unwrap());
+        let m = blueprint_token::mint();
+        let id =
+            crate::db::create_blueprint_token(pool, owner, label, &m.prefix, &m.hash, scope, reach)
+                .await
+                .expect("token stored");
+        (m.token, id)
+    }
+
+    async fn ai(app: &Router, headers: &[(&str, &str)]) -> (StatusCode, String) {
+        let mut b = Request::builder().method("GET").uri("/ai");
+        for (k, v) in headers {
+            b = b.header(*k, *v);
+        }
+        let resp = app
+            .clone()
+            .oneshot(b.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = resp.status();
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, String::from_utf8_lossy(&body).into_owned())
+    }
+
+    #[tokio::test]
+    async fn test_a_live_token_carries_its_label_scope_reach_and_owner() {
+        let (app, pool) = app_with_pool().await;
+        let owner = crate::db::get_owner_user_id(&pool).await.unwrap();
+        let (token, _) = minted(&pool, "laptop", TokenScope::Write, PlanReach::All).await;
+        let (status, body) = ai(&app, &[("authorization", &format!("Bearer {token}"))]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, format!("laptop write All owner {owner}"));
+        // The scheme's case is not part of the secret.
+        let (status, _) = ai(&app, &[("authorization", &format!("bearer {token}"))]).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    /// Every way of not having a live token gets the same answer, so the
+    /// answer says nothing about which tokens exist.
+    #[tokio::test]
+    async fn test_every_request_without_a_live_token_gets_the_same_401() {
+        let (app, pool) = app_with_pool().await;
+        let (token, _) = minted(&pool, "laptop", TokenScope::Read, PlanReach::All).await;
+        // Positive control: the token works before any of the refusals.
+        let bearer = format!("Bearer {token}");
+        assert_eq!(
+            ai(&app, &[("authorization", &bearer)]).await.0,
+            StatusCode::OK
+        );
+
+        let (revoked, revoked_id) = minted(&pool, "old", TokenScope::Read, PlanReach::All).await;
+        let owner = UserId(crate::db::get_owner_user_id(&pool).await.unwrap());
+        assert!(crate::db::revoke_blueprint_token(&pool, revoked_id, owner).await);
+        let never_minted = blueprint_token::mint().token;
+
+        let cases: Vec<(&str, Vec<(&str, String)>)> = vec![
+            ("no header", vec![]),
+            (
+                "wrong scheme",
+                vec![("authorization", format!("Basic {token}"))],
+            ),
+            (
+                "token scheme",
+                vec![("authorization", format!("Token {token}"))],
+            ),
+            ("no scheme", vec![("authorization", token.clone())]),
+            ("empty bearer", vec![("authorization", "Bearer ".into())]),
+            (
+                "garbage",
+                vec![("authorization", "Bearer bp_nonsense".into())],
+            ),
+            (
+                "two spaces",
+                vec![("authorization", format!("Bearer  {token}"))],
+            ),
+            (
+                "trailing text",
+                vec![("authorization", format!("Bearer {token} x"))],
+            ),
+            (
+                "unknown",
+                vec![("authorization", format!("Bearer {never_minted}"))],
+            ),
+            (
+                "revoked",
+                vec![("authorization", format!("Bearer {revoked}"))],
+            ),
+            ("in a cookie", vec![("cookie", format!("session={token}"))]),
+            ("in another header", vec![("x-api-key", token.clone())]),
+        ];
+        let mut answers = std::collections::HashSet::new();
+        for (name, headers) in cases {
+            let headers: Vec<(&str, &str)> =
+                headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            let (status, body) = ai(&app, &headers).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{name}");
+            answers.insert(body);
+        }
+        assert_eq!(answers.len(), 1, "the refusals differ: {answers:?}");
+    }
+
+    /// The other half of "a cookie never satisfies an AI route": the owner's
+    /// own session, which opens every Blueprints page, is not a token.
+    #[tokio::test]
+    async fn test_the_owners_session_cookie_is_not_a_token() {
+        let (app, pool) = app_with_pool().await;
+        let owner = crate::db::get_owner_user_id(&pool).await.unwrap();
+        crate::db::create_session(&pool, "owner-sess", "2099-01-01 00:00:00", owner).await;
+        let (status, _) = ai(&app, &[("cookie", "session=owner-sess")]).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _) = ai(&app, &[("authorization", "Bearer owner-sess")]).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    /// And the reverse: no session extractor takes a token, wherever it is
+    /// put. `/maybe-owner` never rejects, so it must say "nobody".
+    #[tokio::test]
+    async fn test_a_token_is_not_a_session() {
+        let (app, pool) = app_with_pool().await;
+        let (token, _) = minted(&pool, "laptop", TokenScope::Write, PlanReach::All).await;
+        for (k, v) in [
+            ("authorization", format!("Bearer {token}")),
+            ("cookie", format!("session={token}")),
+        ] {
+            for uri in ["/session", "/admin", "/owner"] {
+                let req = Request::builder()
+                    .uri(uri)
+                    .header(k, &v)
+                    .body(Body::empty())
+                    .unwrap();
+                let resp = app.clone().oneshot(req).await.unwrap();
+                assert_eq!(resp.status(), StatusCode::SEE_OTHER, "{uri} {k}");
+            }
+            let req = Request::builder()
+                .uri("/maybe-owner")
+                .header(k, &v)
+                .body(Body::empty())
+                .unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert_eq!(String::from_utf8_lossy(&body), "nobody", "{k}");
+        }
+    }
+
+    /// Revoking takes effect on the very next request, and a refused request
+    /// does not count as a use.
+    #[tokio::test]
+    async fn test_revoking_refuses_the_next_request() {
+        let (app, pool) = app_with_pool().await;
+        let owner = UserId(crate::db::get_owner_user_id(&pool).await.unwrap());
+        let (token, id) = minted(&pool, "laptop", TokenScope::Read, PlanReach::All).await;
+        let bearer = format!("Bearer {token}");
+        let row = &crate::db::list_blueprint_tokens(&pool, owner).await[0];
+        assert!(row.last_used_at.is_none(), "unused until its first request");
+
+        assert_eq!(
+            ai(&app, &[("authorization", &bearer)]).await.0,
+            StatusCode::OK
+        );
+        let row = &crate::db::list_blueprint_tokens(&pool, owner).await[0];
+        assert!(row.last_used_at.is_some(), "a request marks it used");
+
+        assert!(crate::db::revoke_blueprint_token(&pool, id, owner).await);
+        assert_eq!(
+            ai(&app, &[("authorization", &bearer)]).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    /// A token is the owner's or it is nothing. The lookup requires
+    /// `is_owner` on the token's user, so a token whose user stops being the
+    /// owner is refused even though its row is live.
+    #[tokio::test]
+    async fn test_a_token_whose_user_is_not_the_owner_is_refused() {
+        let (app, pool) = app_with_pool().await;
+        let (token, _) = minted(&pool, "laptop", TokenScope::Write, PlanReach::All).await;
+        let bearer = format!("Bearer {token}");
+        assert_eq!(
+            ai(&app, &[("authorization", &bearer)]).await.0,
+            StatusCode::OK
+        );
+
+        // Nothing in the app can demote the owner, so the test does it to
+        // the row directly.
+        sqlx::query("UPDATE users SET is_owner = 0, is_admin = 1 WHERE is_owner = 1")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            ai(&app, &[("authorization", &bearer)]).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+
+        // Nor does a row that names a plain member work, however it got there.
+        let sam = crate::db::create_user(&pool, "sam", "hash").await.unwrap();
+        let m = blueprint_token::mint();
+        crate::db::create_blueprint_token(
+            &pool,
+            UserId(sam),
+            "planted",
+            &m.prefix,
+            &m.hash,
+            TokenScope::Write,
+            PlanReach::All,
+        )
+        .await
+        .expect("stored");
+        let planted = format!("Bearer {}", m.token);
+        assert_eq!(
+            ai(&app, &[("authorization", &planted)]).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    /// The module's promise that nothing logs a token rests on there being
+    /// no place that formats one. This file's refusals log fixed text only.
+    #[test]
+    fn test_the_token_extractor_logs_nothing_the_request_sent() {
+        let src = include_str!("middleware.rs");
+        let start = src.find("pub struct BlueprintToken").unwrap();
+        let end = src.find("pub fn extract_session_cookie").unwrap();
+        let extractor = &src[start..end];
+        for line in extractor.lines().filter(|l| l.contains("tracing::")) {
+            assert!(
+                !line.contains('{'),
+                "a log line in the token extractor interpolates something: {line}"
+            );
+        }
+        assert!(!extractor.contains("extract_session_cookie"));
+        assert!(!extractor.contains("COOKIE"));
+        assert!(!extractor.contains("\"cookie\""));
     }
 
     fn local_req(peer: &str, header: Option<(&str, &str)>) -> Request<Body> {

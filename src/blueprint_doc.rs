@@ -9,7 +9,10 @@
 //!   reported, never refused.
 //! - **Count** it, for the save response and the outline's headline.
 //! - **Outline** it, for the Askama view beside the canvas (the no-JS and
-//!   screen-reader view).
+//!   screen-reader view) and for the `outline.md` an AI reads. Both are drawn
+//!   from one [`Outline`], so they cannot disagree about a plan.
+//! - **Export** it for an AI: the same text with `layout` taken out
+//!   ([`export_without_layout`]).
 //!
 //! It never rewrites a document. The route stores the text exactly as it
 //! arrived, and parsing here keeps key order ([`IndexMap`]), because a port's
@@ -21,7 +24,7 @@
 
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{value::RawValue, Value};
 
 pub const STATUSES: [&str; 4] = ["idea", "planned", "building", "done"];
 pub const KINDS: [&str; 2] = ["machine", "blueprint"];
@@ -387,6 +390,15 @@ impl Summary {
             self.mismatch
         )
     }
+
+    /// The same counts as `outline.md` words them: "8 nodes · 12 wires ·
+    /// 1 dangling · 1 mismatch", never pluralised (`outlineMd()`).
+    pub fn md_line(&self) -> String {
+        format!(
+            "{} nodes · {} wires · {} dangling · {} mismatch",
+            self.nodes, self.wires, self.dangling, self.mismatch
+        )
+    }
 }
 
 // ── The outline ─────────────────────────────────────────────────────────────
@@ -394,14 +406,24 @@ impl Summary {
 // What the Askama outline draws, computed here so the template only loops and
 // prints. It lists every graph, root first, each node with its ports and
 // where its outputs go, then the wires with what is wrong with them.
+//
+// Two templates draw it: the HTML outline beside the canvas, and the
+// `outline.md` an AI reads (`templates/blueprint/outline.md`). The `md`
+// fields are that second one's lines, in the format of `outlineMd()` in
+// `docs/design/blueprint-planner/canvas/Plan.dc.html`.
 
 pub struct Outline {
     pub summary: Summary,
     pub graphs: Vec<OutlineGraph>,
+    /// Every problem in the plan, graph by graph, as `outline.md` lists them:
+    /// "mismatch: a.x (T) → b.y (U)" or "dangling: a.x → b.y (why)".
+    pub problems: Vec<String>,
 }
 
 pub struct OutlineGraph {
     pub title: String,
+    /// The `outline.md` heading: "main (root)" or "db (opened by main/db)".
+    pub md_title: String,
     pub sub: String,
     pub nodes: Vec<OutlineNode>,
     pub wires: Vec<OutlineWire>,
@@ -418,6 +440,9 @@ pub struct OutlineNode {
     pub outs: String,
     pub ins: String,
     pub note: String,
+    /// The node's one line in `outline.md`:
+    /// "feed [machine, done] out(page: Html → respond.body) in(req: Request) — note".
+    pub md: String,
 }
 
 pub struct OutlineWire {
@@ -437,6 +462,7 @@ fn opener_of(doc: &Doc, g: &str) -> Option<String> {
 }
 
 pub fn outline(doc: &Doc) -> Outline {
+    let mut problems = Vec::new();
     let graphs = graph_order(doc)
         .into_iter()
         .map(|g| {
@@ -463,6 +489,34 @@ pub fn outline(doc: &Doc) -> Outline {
                             }
                         })
                         .collect();
+                    // The same outputs for `outline.md`, where each
+                    // destination also says what is wrong with its wire.
+                    let md_outs: Vec<String> = n
+                        .out
+                        .iter()
+                        .map(|(k, t)| {
+                            let from = format!("{name}.{k}");
+                            let to: Vec<String> = checks
+                                .iter()
+                                .filter(|w| w.a == from)
+                                .map(|w| {
+                                    let flag = if w.dangling() {
+                                        " (dangling)"
+                                    } else if w.mismatch {
+                                        " (mismatch)"
+                                    } else {
+                                        ""
+                                    };
+                                    format!("{}{flag}", w.b)
+                                })
+                                .collect();
+                            if to.is_empty() {
+                                format!("{k}: {t}")
+                            } else {
+                                format!("{k}: {t} → {}", to.join(", "))
+                            }
+                        })
+                        .collect();
                     let ins: Vec<String> = n.ins.iter().map(|(k, t)| format!("{k}: {t}")).collect();
                     let kind = if n.kind == "blueprint" {
                         let sub = n.graph.as_ref().and_then(Value::as_str).unwrap_or("?");
@@ -470,7 +524,19 @@ pub fn outline(doc: &Doc) -> Outline {
                     } else {
                         n.kind.clone()
                     };
+                    let md = format!(
+                        "{name} [{kind}, {}] out({}) in({}){}",
+                        n.status.as_deref().unwrap_or("—"),
+                        md_outs.join("; "),
+                        ins.join(", "),
+                        n.note
+                            .as_deref()
+                            .filter(|note| !note.is_empty())
+                            .map(|note| format!(" — {note}"))
+                            .unwrap_or_default()
+                    );
                     OutlineNode {
+                        md,
                         name: name.clone(),
                         status: n.status.clone().unwrap_or_else(|| "—".into()),
                         status_class: n.status.clone().unwrap_or_else(|| "none".into()),
@@ -513,19 +579,35 @@ pub fn outline(doc: &Doc) -> Outline {
                     }
                 })
                 .collect();
-            let (title, sub) = if g == doc.root {
-                (format!("{g} (root)"), "the plan’s top level".to_string())
+            for w in &checks {
+                let (ft, tt) = (
+                    w.from_type.as_deref().unwrap_or(""),
+                    w.to_type.as_deref().unwrap_or(""),
+                );
+                if w.mismatch {
+                    problems.push(format!("mismatch: {} ({ft}) → {} ({tt})", w.a, w.b));
+                }
+                if w.dangling() {
+                    problems.push(format!("dangling: {} → {} ({})", w.a, w.b, w.why));
+                }
+            }
+            let (title, md_title, sub) = if g == doc.root {
+                (
+                    format!("{g} (root)"),
+                    format!("{g} (root)"),
+                    "the plan’s top level".to_string(),
+                )
             } else {
+                let opener = opener_of(doc, g);
                 (
                     g.to_string(),
-                    format!(
-                        "opened by {}",
-                        opener_of(doc, g).unwrap_or_else(|| "nothing".into())
-                    ),
+                    format!("{g} (opened by {})", opener.as_deref().unwrap_or("")),
+                    format!("opened by {}", opener.as_deref().unwrap_or("nothing")),
                 )
             };
             OutlineGraph {
                 title,
+                md_title,
                 sub,
                 nodes,
                 wires,
@@ -535,7 +617,24 @@ pub fn outline(doc: &Doc) -> Outline {
     Outline {
         summary: summarize(doc),
         graphs,
+        problems,
     }
+}
+
+// ── The export an AI edits ──────────────────────────────────────────────────
+
+/// A stored plan as the AI gets it: the same text with the top-level
+/// `layout` taken out, so an AI edit cannot shuffle the boxes.
+///
+/// Only the top level is parsed, and each value there is kept as the text it
+/// was ([`RawValue`]). What is written back is therefore byte for byte what
+/// was stored, inside every value: a port's place among its keys is its row
+/// on the node, and nothing here can reorder one. `None` if the text is not
+/// a JSON object, which a stored plan always is.
+pub fn export_without_layout(payload: &str) -> Option<String> {
+    let mut top: IndexMap<String, Box<RawValue>> = serde_json::from_str(payload).ok()?;
+    top.shift_remove("layout");
+    serde_json::to_string(&top).ok()
 }
 
 /// The document a new plan starts as: one empty root graph.
@@ -717,5 +816,72 @@ mod tests {
     fn test_empty_plan_is_a_valid_plan() {
         let doc = parse(EMPTY_PLAN).unwrap();
         assert_eq!(summarize(&doc), Summary::default());
+    }
+
+    /// The node lines and problems of `outline.md`, as `outlineMd()` words
+    /// them. The route's tests pin the whole rendered text.
+    #[test]
+    fn test_outline_carries_the_markdown_lines() {
+        let o = outline(&parse(DEMO).unwrap());
+        assert_eq!(
+            o.summary.md_line(),
+            "11 nodes · 14 wires · 1 dangling · 1 mismatch"
+        );
+        assert_eq!(
+            o.graphs
+                .iter()
+                .map(|g| g.md_title.as_str())
+                .collect::<Vec<_>>(),
+            ["main (root)", "db (opened by main/db)"]
+        );
+        let router = o.graphs[0]
+            .nodes
+            .iter()
+            .find(|n| n.name == "router")
+            .unwrap();
+        assert!(router.md.starts_with("router [machine, "), "{}", router.md);
+        assert!(
+            router.md.contains(
+                "out(page: Request → session.req, handler.req; api: Request → session.req; ai: Request → token_gate.bearer (mismatch)) in(req: Request)"
+            ),
+            "{}",
+            router.md
+        );
+        assert_eq!(
+            o.problems,
+            [
+                "mismatch: router.ai (Request) → token_gate.bearer (Header)",
+                r#"dangling: exporter.outline → claude.context (no node "claude")"#,
+            ]
+        );
+        // As many problems as the headline counts.
+        assert_eq!(o.problems.len(), o.summary.dangling + o.summary.mismatch);
+    }
+
+    #[test]
+    fn test_export_drops_only_the_top_level_layout() {
+        // A node may be called `layout`; only the top-level key goes.
+        let stored = r#"{"v":1, "layout":{"main/layout":[1,2]}, "root":"main",
+ "graphs":{"main":{"nodes":{"layout":{"kind":"machine","in":{"b":"T","a":"T"}}},"wires":[]}}}"#;
+        assert_eq!(
+            export_without_layout(stored).unwrap(),
+            r#"{"v":1,"root":"main","graphs":{"main":{"nodes":{"layout":{"kind":"machine","in":{"b":"T","a":"T"}}},"wires":[]}}}"#
+        );
+        // No layout to drop: the same document comes back.
+        assert_eq!(
+            export_without_layout(r#"{"v":1,"root":"main","graphs":{}}"#).unwrap(),
+            r#"{"v":1,"root":"main","graphs":{}}"#
+        );
+        assert_eq!(
+            export_without_layout(EMPTY_PLAN).unwrap(),
+            r#"{"v":1,"root":"main","graphs":{"main":{"nodes":{},"wires":[]}}}"#
+        );
+    }
+
+    #[test]
+    fn test_export_of_something_that_is_not_an_object_is_none() {
+        for bad in ["", "[]", "42", "null", "{", r#"{"v":1"#] {
+            assert!(export_without_layout(bad).is_none(), "{bad:?}");
+        }
     }
 }

@@ -23,6 +23,11 @@
 //!
 //! The demo is a committed file loaded with `include_str!`. It is never
 //! seeded into the database, so it cannot be edited by anyone.
+//!
+//! Two neighbours share this section. [`super::blueprint_tokens`] is the
+//! owner's token panel at `/blueprints/tokens`, and [`super::blueprint_ai`]
+//! is what those tokens open, under `/api/blueprints/ai/`. Nothing in this
+//! file accepts a token: every extractor here reads the session cookie.
 
 use crate::{
     blueprint_doc::{self, Outline, Summary},
@@ -47,7 +52,8 @@ use std::sync::Arc;
 
 /// The visitor demo: the site's own request flow. Committed once and never
 /// seeded, so nothing can write to it.
-const DEMO_PLAN: &str = include_str!("../../docs/design/blueprint-planner/demo-plan.json");
+pub(super) const DEMO_PLAN: &str =
+    include_str!("../../docs/design/blueprint-planner/demo-plan.json");
 
 /// Makes JSON safe inside `<script type="application/json">`. The browser
 /// never runs it, but it does look for `</script` to end the element, and port
@@ -59,13 +65,13 @@ fn script_safe(json: &str) -> String {
         .replace('&', "\\u0026")
 }
 
-fn not_found() -> Response {
+pub(super) fn not_found() -> Response {
     StatusCode::NOT_FOUND.into_response()
 }
 
 /// A path id. Anything that is not a positive number is a 404 like any other
 /// id that does not exist, rather than the 400 a typed `Path<i64>` would give.
-fn path_id(s: &str) -> Option<i64> {
+pub(super) fn path_id(s: &str) -> Option<i64> {
     s.parse::<i64>().ok().filter(|n| *n > 0)
 }
 
@@ -89,7 +95,7 @@ pub struct RailPlan {
     pub current: bool,
 }
 
-async fn rail(
+pub(super) async fn rail(
     state: &AppState,
     owner: UserId,
     open_project: Option<i64>,

@@ -1,0 +1,44 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT pl.project_id as \"project_id!\", pl.id as \"plan_id!\", pl.name as \"name!\",\n                  pl.payload as \"payload!\", pl.rev as \"rev!\"\n           FROM blueprint_plans pl\n           JOIN blueprint_projects p ON p.id = pl.project_id\n           WHERE p.user_id = ? AND p.name = ? AND (? IS NULL OR pl.id = ?)\n           ORDER BY pl.name",
+  "describe": {
+    "columns": [
+      {
+        "name": "project_id!",
+        "ordinal": 0,
+        "type_info": "Integer"
+      },
+      {
+        "name": "plan_id!",
+        "ordinal": 1,
+        "type_info": "Integer"
+      },
+      {
+        "name": "name!",
+        "ordinal": 2,
+        "type_info": "Text"
+      },
+      {
+        "name": "payload!",
+        "ordinal": 3,
+        "type_info": "Text"
+      },
+      {
+        "name": "rev!",
+        "ordinal": 4,
+        "type_info": "Integer"
+      }
+    ],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": [
+      false,
+      true,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "e1ffcbb440baeb1aa4f8513e8ad1b17c80b4b4d97c9f04c1da9757d4efc69c6f"
+}

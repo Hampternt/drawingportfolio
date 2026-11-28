@@ -544,3 +544,117 @@ pub enum BlueprintSaveOutcome {
     /// No such plan for this user.
     Missing,
 }
+
+/// What an AI token may do. `Write` also allows the PUT; both may read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenScope {
+    Read,
+    Write,
+}
+
+impl TokenScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TokenScope::Read => "read",
+            TokenScope::Write => "write",
+        }
+    }
+
+    /// What the mint form sent. Strict: anything but the two words is `None`,
+    /// and the form is refused.
+    pub fn from_form(s: &str) -> Option<Self> {
+        match s {
+            "read" => Some(TokenScope::Read),
+            "write" => Some(TokenScope::Write),
+            _ => None,
+        }
+    }
+
+    /// What a row holds. The column's CHECK allows only the two words; if a
+    /// row ever held anything else it reads as the lesser scope.
+    pub fn from_row(s: &str) -> Self {
+        match s {
+            "write" => TokenScope::Write,
+            _ => TokenScope::Read,
+        }
+    }
+}
+
+/// Which plans an AI token reaches: every plan of the owner, or exactly one.
+///
+/// Every `db.rs` function behind the AI routes takes one of these beside the
+/// owner's [`UserId`] and puts it in its `WHERE`, so a plan outside a token's
+/// reach behaves exactly like one that does not exist. A handler cannot
+/// forget the check: there is no way to call those functions without it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanReach {
+    All,
+    /// One `blueprint_plans.id`. If that plan was deleted the id matches
+    /// nothing, ever again: plan ids are never reused.
+    Only(i64),
+}
+
+impl PlanReach {
+    pub fn from_row(plan_id: Option<i64>) -> Self {
+        match plan_id {
+            None => PlanReach::All,
+            Some(id) => PlanReach::Only(id),
+        }
+    }
+
+    /// The plan id to bind into a query: `NULL` for every plan.
+    pub fn only(self) -> Option<i64> {
+        match self {
+            PlanReach::All => None,
+            PlanReach::Only(id) => Some(id),
+        }
+    }
+}
+
+/// A live token as its lookup returns it: who minted it and what it may do.
+/// Never the token or its hash.
+#[derive(Debug, Clone)]
+pub struct BlueprintTokenAuth {
+    pub id: i64,
+    pub user_id: i64,
+    pub label: String,
+    pub scope: TokenScope,
+    pub reach: PlanReach,
+}
+
+/// A token as the panel lists it. Never the token or its hash: only the
+/// prefix is kept in readable form.
+#[derive(Debug, Clone)]
+pub struct BlueprintTokenRow {
+    pub id: i64,
+    pub label: String,
+    pub prefix: String,
+    pub scope: TokenScope,
+    /// `None`: every plan. `Some`: scoped to one plan.
+    pub plan_id: Option<i64>,
+    /// "project / plan" of the plan it is scoped to. `None` when the token
+    /// reaches every plan, and also when its one plan has been deleted.
+    pub plan_name: Option<String>,
+    pub created_at: String,
+    pub last_used_at: Option<String>,
+    pub revoked_at: Option<String>,
+}
+
+/// A plan the AI asked for by name, with the ids a save will need.
+#[derive(Debug, Clone)]
+pub struct BlueprintNamedPlan {
+    #[allow(dead_code)] // the AI's save addresses the plan by its ids (slice S5)
+    pub project_id: i64,
+    pub plan_id: i64,
+    pub name: String,
+    pub payload: String,
+    pub rev: i64,
+}
+
+/// One line of the AI's index: a plan a token reaches, by its names.
+#[derive(Debug, Clone)]
+pub struct BlueprintReachedPlan {
+    pub project: String,
+    pub name: String,
+    pub rev: i64,
+}
