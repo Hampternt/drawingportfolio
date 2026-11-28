@@ -1,7 +1,7 @@
 # Blueprints part 2 — S4–S6: AI read, AI write and revisions
 
-**Status:** approved 2026-11-28 (the owner started a separate build session). Tracking issues: #31 (part 2), with #32 (S4), #33 (S5) and #34 (S6); epic #29.
-Branch: `feat/blueprints-ai-api`, cut from `dev`. Neither exists yet (see Guidelines).
+**Status:** building, paused 2026-11-28. S4, S5 and S6 are committed and pass their slice checks; the review, the browser smoke load and the full gate are not done (see Progress). Tracking issues: #31 (part 2), with #32 (S4), #33 (S5) and #34 (S6); epic #29.
+Branch: `kepler/29-feat/blueprint-planner` (the Kepler task worktree's branch, standing in for `feat/blueprints-ai-api`). `dev` has not been recreated yet (see Guidelines).
 
 ## Goal
 
@@ -281,6 +281,98 @@ One round at the end, unless the owner asks for a midpoint after S4.
    and the History fragment are `404`.
 
 All test data is made up and lives in the local dev DB only.
+
+## Progress (paused 2026-11-28)
+
+A working note for whoever resumes. It is folded into Built at handover and
+then deleted.
+
+**Committed** on `kepler/29-feat/blueprint-planner`, nine commits from
+`7ef8593` to `18105c5`, nothing pushed:
+
+- **S4, AI read** (`7ef8593`, `effef09`): migration 026 `blueprint_tokens`,
+  `src/blueprint_token.rs` (mint and hash), the `BlueprintToken` extractor,
+  the token panel at `/blueprints/tokens`, and the four GET routes under
+  `/api/blueprints/ai/` in `src/routes/blueprint_ai.rs`.
+- **S5, AI write** (`b97422e`, `1bdefd3`, `464bd5a`, `d1459e0`): the AI's
+  PUT, `merge_layout` in `src/blueprint_doc.rs`, `GET …/{plan}/rev`, the
+  tab's poll (`mayPoll` and `pollVerdict` in `static/blueprint-model.js`),
+  the nginx `limit_req` zone (60r/m, burst 20, answering 429), and the
+  snippet at `docs/design/blueprint-planner/claude-md-snippet.md`.
+- **S6, revisions** (`c4e8142`, `0136d08`, `18105c5`): migration 027
+  `blueprint_revisions` with its backfill, the save and its revision in one
+  transaction, the History tab, and revert at
+  `POST /api/blueprints/{project}/{plan}/revert/{rev}`.
+
+**Checked so far.** Each slice was built by one agent and then checked by a
+second, independent one that ran the slice gates, booted the server and
+exercised the routes with `curl`. All three passed; the two fix commits
+(`d1459e0`, `18105c5`) answer what those checks found. The second check of
+S6, after its fix, was stopped part-way when the work was paused. On
+`18105c5`, run by the main session:
+
+```
+CHECK OK — compiles, JS syntax clean. (Logic touched? Run targeted tests too.)
+SQLX_OFFLINE=true cargo test -p drawingportfolio
+test result: ok. 496 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.98s
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+node tests/js/blueprint-model.test.js
+460 checks, all passed
+```
+
+That is the quick gate and the root package's tests. **`./scripts/verify.sh`
+has not been run**, so the `drinkinggame` suite, `cargo fmt --check` and
+clippy from clean are unconfirmed on this head.
+
+**Left to do, in order:**
+
+1. The review this plan requires (Guidelines, "Review before the full
+   gate"), with its findings fixed. Not started.
+2. The smoke load in a real browser. Nothing built here has been opened in
+   one: the token panel (layout, Copy, the boosted mint keeping the token out
+   of htmx's history), the History tab, the revert click, and the banner's
+   three wordings.
+3. The repo ritual still open: the test count in `CLAUDE.md` and
+   `WORKSPACE_TESTS` in `/docs` (both still say 1375), and `/docs`' wording
+   where it describes Blueprints.
+4. `./scripts/verify.sh`, then Built, with the exact `curl` lines.
+5. The owner's test, then the merge: recreate `dev` from `origin/master`
+   first. `deploy/nginx.conf` is copied to the server by hand at release, and
+   has not been through `nginx -t` (there is no nginx on the dev machine).
+
+**Done differently from the plan, for the owner to confirm:**
+
+- The mint form defaults to **read** scope. The Tokens board has write
+  checked.
+- The token panel sits beside the rail, like the other owner pages, not
+  full-width as on the board.
+- On the AI's PUT a plan the token does not reach is a `404` before a read
+  token's `403`, and a body whose merged text passes 1 MB is a `413`.
+- A run of browser saves keeps only its **latest** state. The earlier revs
+  of the run are not in the history, and a new plan's empty rev-1 row is
+  moved forward by the first save within 10 minutes.
+- Revisions written by SQL (the backfill, the seed) hold no counts; the
+  History tab counts them on read.
+- The banner has three wordings (a refused save, unsent edits when the poll
+  found a newer rev, nothing lost), where the board draws one.
+- The snippet names the env var `BLUEPRINTS_TOKEN` and the host
+  `https://portfolio.dblo.net`.
+
+**Noted by the checks and not acted on:**
+
+- Each AI write puts its new nodes in a new column right of everything, so
+  repeated one-node writes move the canvas rightwards.
+- The early `412` in `put_plan_json` (the stored rev is not the `If-Match`
+  rev) is reached by no test.
+- A database error on the token lookup answers `401`, like a revoked token.
+- The History tab's message line is not cleared when the list refreshes, and
+  a signed-out revert gets the generic failure message.
+- `CLAUDE.md` says `BlueprintToken` differs from "the four above"; five
+  extractors are listed above it.
+
+**The dev setup in this worktree** (not committed): `.env` binds
+`127.0.0.1:3129`, and `portfolio.db` is migrated through 027 and seeded. It
+also holds tokens and revisions left by the checks, all made up.
 
 ## Built
 

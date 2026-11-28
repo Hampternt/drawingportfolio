@@ -27,14 +27,15 @@ from this file on 2026-08-12; `git log docs/WORKTREES.md` recovers them.
 
 ## Streams
 
-- **Blueprints part 2** (`feat/blueprints-ai-api`, to be cut from `dev`;
+- **Blueprints part 2** (`kepler/29-feat/blueprint-planner`, the Kepler task
+  worktree's branch, standing in for the planned `feat/blueprints-ai-api`;
   merges → `dev`, then `dev → master` after the owner's test): slices S4–S6,
   the AI read and write API behind minted tokens, and revisions. Plan:
-  `docs/manifests/2026-11-28-blueprints-ai-api.md`, approved 2026-11-28;
-  tracking issue #31. **`dev` does not exist
-  right now:** it was deleted by hand after #37 (GitHub's delete-on-merge is
-  off), against the convention above. Recreate it from `origin/master` before
-  cutting the branch.
+  `docs/manifests/2026-11-28-blueprints-ai-api.md`; tracking issue #31.
+  **Building, paused 2026-11-28:** the plan's Progress section says what is
+  committed and what is left. **`dev` does not exist right now:** it was
+  deleted by hand after #37 (GitHub's delete-on-merge is off), against the
+  convention above. Recreate it from `origin/master` before the merge.
 - **Blueprints part 1** (`kepler/feat/blueprints-editor`) — S0–S3 **LANDED**
   via #37 (`dev → master`, 2026-11-21). Plan:
   `docs/manifests/2026-11-10-blueprints-editor.md`; epic #29.
