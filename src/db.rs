@@ -6458,6 +6458,63 @@ mod tests {
         assert_eq!(bp_revisions(&pool, id).await, rows);
     }
 
+    /// The revision is written in the save's own transaction: when it cannot
+    /// be written, the compare-and-set that had already matched is undone
+    /// with it. A row planted at the plan's next rev makes the revision's
+    /// INSERT fail on UNIQUE (plan_id, rev), for every kind of writer.
+    #[tokio::test]
+    async fn test_a_save_whose_revision_cannot_be_written_changes_nothing() {
+        let pool = test_pool().await;
+        let p = bp_project(&pool, "site", OWNER).await;
+        let id = bp_plan(&pool, p, "flow", OWNER).await;
+        let saved = save_blueprint_plan(&pool, p, id, OWNER, ONE_MACHINE, 1, &AI).await;
+        assert_eq!(
+            saved,
+            BlueprintSaveOutcome::Saved(2),
+            "the positive control"
+        );
+
+        // Planted as a token's row, so a browser save cannot take it for the
+        // run it is continuing and has to insert, as the other two always do.
+        sqlx::query(
+            "INSERT INTO blueprint_revisions (plan_id, rev, payload, author)
+             VALUES (?, 3, 'planted', 'token')",
+        )
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let before = bp_revisions(&pool, id).await;
+        assert_eq!(before.len(), 3);
+
+        let revert = BlueprintAuthor::Revert { of_rev: 1 };
+        for author in [&*AI, &BROWSER, &revert] {
+            let refused = save_blueprint_plan(&pool, p, id, OWNER, TWO_MACHINES, 2, author).await;
+            assert_ne!(refused, BlueprintSaveOutcome::Saved(3), "{author:?}");
+            let plan = get_blueprint_plan(&pool, p, id, OWNER).await.unwrap();
+            assert_eq!(
+                (plan.rev, plan.payload.as_str()),
+                (2, ONE_MACHINE),
+                "{author:?}: the plan's write was rolled back"
+            );
+            assert_eq!(bp_revisions(&pool, id).await, before, "{author:?}");
+        }
+
+        // Nothing was left locked or half done: with the planted row gone,
+        // the same save lands and has its one revision.
+        sqlx::query("DELETE FROM blueprint_revisions WHERE plan_id = ? AND rev = 3")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let saved = save_blueprint_plan(&pool, p, id, OWNER, TWO_MACHINES, 2, &AI).await;
+        assert_eq!(saved, BlueprintSaveOutcome::Saved(3));
+        assert_eq!(
+            bp_revisions(&pool, id).await[2],
+            (3, "token".to_string(), TWO_MACHINES.to_string())
+        );
+    }
+
     /// The editor autosaves after every edit. Browser saves within ten
     /// minutes of each other are one row, whose rev, payload, counts and
     /// updated time move while its created time stays where the run began.
