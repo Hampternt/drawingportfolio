@@ -900,24 +900,50 @@ pub fn merge_layout(body: AiBody, stored: &str) -> Merged {
     }
 }
 
-/// Every dangling wire and mismatch, as the answer to an AI's write lists
-/// them: the shape of `validation()` in
-/// `docs/design/blueprint-planner/canvas/Plan.dc.html`. Each names its graph
-/// and its wire, then why it dangles or which two types differ.
-pub fn problem_list(doc: &Doc) -> Vec<Value> {
+/// One dangling wire or mismatch, as the answer to an AI's write lists it:
+/// the shape of `validation()` in
+/// `docs/design/blueprint-planner/canvas/Plan.dc.html`. It names its graph and
+/// its wire, then `why` it dangles, or the two types (`from`, `to`) that
+/// differ.
+#[derive(Debug, Serialize)]
+pub struct Problem {
+    /// "dangling" or "mismatch".
+    pub kind: &'static str,
+    pub graph: String,
+    pub wire: [String; 2],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
+}
+
+/// Every problem in the plan, the root graph's first.
+pub fn problem_list(doc: &Doc) -> Vec<Problem> {
     let mut problems = Vec::new();
     for g in graph_order(doc) {
         for w in check_graph(&doc.graphs[g]) {
+            let wire = [w.a.clone(), w.b.clone()];
             if w.dangling() {
-                problems.push(serde_json::json!({
-                    "kind": "dangling", "graph": g, "wire": [w.a, w.b], "why": w.why,
-                }));
+                problems.push(Problem {
+                    kind: "dangling",
+                    graph: g.to_string(),
+                    wire: wire.clone(),
+                    why: Some(w.why.clone()),
+                    from: None,
+                    to: None,
+                });
             }
             if w.mismatch {
-                problems.push(serde_json::json!({
-                    "kind": "mismatch", "graph": g, "wire": [w.a, w.b],
-                    "from": w.from_type, "to": w.to_type,
-                }));
+                problems.push(Problem {
+                    kind: "mismatch",
+                    graph: g.to_string(),
+                    wire,
+                    why: None,
+                    from: w.from_type,
+                    to: w.to_type,
+                });
             }
         }
     }
@@ -1377,12 +1403,17 @@ mod tests {
         let problems = problem_list(&doc);
         let s = summarize(&doc);
         assert_eq!(problems.len(), s.dangling + s.mismatch);
+        let problems = serde_json::to_value(&problems).unwrap();
+        let problems = problems.as_array().unwrap();
         let dangling = problems.iter().find(|p| p["kind"] == "dangling").unwrap();
         assert_eq!(dangling["graph"], "main");
         assert_eq!(dangling["wire"].as_array().unwrap().len(), 2);
         assert!(dangling["why"].as_str().unwrap().starts_with("no "));
+        // A dangling wire has no types to compare, and says nothing of them.
+        assert!(dangling.get("from").is_none() && dangling.get("to").is_none());
         let mismatch = problems.iter().find(|p| p["kind"] == "mismatch").unwrap();
         assert!(mismatch["from"].is_string() && mismatch["to"].is_string());
+        assert!(mismatch.get("why").is_none());
         assert_ne!(mismatch["from"], mismatch["to"]);
     }
 }

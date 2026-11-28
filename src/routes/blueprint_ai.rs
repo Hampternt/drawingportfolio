@@ -289,6 +289,20 @@ fn stale(rev: i64) -> Response {
     )
 }
 
+/// The answer to a write that landed, in the order the design shows it
+/// (`validation()` in `Plan.dc.html`), plus `notes`.
+#[derive(Serialize)]
+struct WriteAnswer {
+    rev: i64,
+    nodes: usize,
+    wires: usize,
+    dangling: usize,
+    mismatches: usize,
+    problems: Vec<blueprint_doc::Problem>,
+    /// What the server did to the layout on the AI's behalf.
+    notes: Vec<String>,
+}
+
 /// What `notes` tells the AI about its write: everything the server did to
 /// the layout on its behalf. Empty when it did nothing.
 fn notes(had_layout: bool, merged: &blueprint_doc::Merged) -> Vec<String> {
@@ -409,19 +423,19 @@ async fn put_plan_json(
     )
     .await;
     match saved {
-        BlueprintSaveOutcome::Saved(rev) => with_etag(
-            StatusCode::OK,
-            rev,
-            serde_json::json!({
-                "rev": rev,
-                "nodes": summary.nodes,
-                "wires": summary.wires,
-                "dangling": summary.dangling,
-                "mismatches": summary.mismatch,
-                "problems": problems,
-                "notes": notes(had_layout, &merged),
+        BlueprintSaveOutcome::Saved(rev) => (
+            [(header::ETAG, format!("\"{rev}\""))],
+            Json(WriteAnswer {
+                rev,
+                nodes: summary.nodes,
+                wires: summary.wires,
+                dangling: summary.dangling,
+                mismatches: summary.mismatch,
+                problems,
+                notes: notes(had_layout, &merged),
             }),
-        ),
+        )
+            .into_response(),
         BlueprintSaveOutcome::Stale(rev) => stale(rev),
         BlueprintSaveOutcome::Missing => not_found(),
     }
@@ -1062,6 +1076,15 @@ mod tests {
         assert_eq!(a.header("etag"), "\"2\"");
         assert_eq!(a.header("access-control-allow-origin"), "");
 
+        // The design's shape, in the design's order: the rev and the counts
+        // lead, where a reader (or an AI skimming) looks first.
+        assert!(
+            a.body.starts_with(
+                r#"{"rev":2,"nodes":2,"wires":3,"dangling":1,"mismatches":1,"problems":[{"kind":"mismatch","graph":"main","wire":["fetch.count","render.total"],"from":"usize","to":"String"}"#
+            ),
+            "{}",
+            a.body
+        );
         let j = json(&a);
         assert_eq!(j["rev"], 2);
         assert_eq!(
