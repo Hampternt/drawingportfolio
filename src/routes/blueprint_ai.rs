@@ -19,21 +19,26 @@
 //! What is served never includes `layout`. Positions belong to the canvas,
 //! and an AI that never sees them cannot shuffle the boxes.
 //!
-//! This slice (S4) is read-only. The write (`PUT …/{plan}.json`, slice S5)
-//! goes on the same route as the JSON export and must also check
-//! `token.scope`.
+//! **The write** (`PUT …/{plan}.json`) shares its route with the export. It
+//! is the one handler here that changes anything, so it also checks
+//! `token.scope` itself: the extractor only says the token is live. It saves
+//! through `db::save_blueprint_plan`, the same compare-and-set the browser's
+//! save uses, and the layout stays the server's
+//! ([`blueprint_doc::merge_layout`]).
 
+use super::blueprint::{if_match, json_error, with_etag};
 use crate::{
     blueprint_doc::{self, Outline},
     db,
     middleware::BlueprintToken,
-    models::{BlueprintNamedPlan, PlanReach},
+    models::{BlueprintNamedPlan, BlueprintSaveOutcome, PlanReach, TokenScope},
     AppState,
 };
 use askama::Template;
 use axum::{
-    extract::{Path, State},
-    http::{header, StatusCode},
+    body::Bytes,
+    extract::{DefaultBodyLimit, Path, State},
+    http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::get,
     Json, Router,
@@ -269,6 +274,159 @@ async fn plan_json(
         .into_response()
 }
 
+// ── The write ───────────────────────────────────────────────────────────────
+
+/// The `412`: the plan is not at the rev this write started from. It carries
+/// the rev it is at, as the browser's save is answered.
+fn stale(rev: i64) -> Response {
+    with_etag(
+        StatusCode::PRECONDITION_FAILED,
+        rev,
+        serde_json::json!({
+            "rev": rev,
+            "errors": ["this plan changed since that rev: fetch it again and redo the edit"]
+        }),
+    )
+}
+
+/// What `notes` tells the AI about its write: everything the server did to
+/// the layout on its behalf. Empty when it did nothing.
+fn notes(had_layout: bool, merged: &blueprint_doc::Merged) -> Vec<String> {
+    let mut notes = Vec::new();
+    if had_layout {
+        notes.push(
+            "\"layout\" in the body was ignored: positions belong to the canvas, and the stored \
+             ones were kept"
+                .to_string(),
+        );
+    }
+    if !merged.placed.is_empty() {
+        notes.push(format!(
+            "placed beside the existing nodes: {}",
+            merged.placed.join(", ")
+        ));
+    }
+    if merged.dropped > 0 {
+        notes.push(format!(
+            "dropped the stored position of {} node{} no longer in the plan",
+            merged.dropped,
+            if merged.dropped == 1 { "" } else { "s" }
+        ));
+    }
+    notes
+}
+
+/// `PUT /api/blueprints/ai/{project}/{plan}.json`: the whole document, as the
+/// export gave it and the AI edited it.
+///
+/// The refusals, in the order they are decided:
+///
+/// - `401` no live token (the extractor, before anything here runs).
+/// - `404` a plan this token does not reach, or that does not exist. This
+///   comes before the scope check, so a read token learns nothing from a PUT
+///   that a GET would not tell it.
+/// - `403` a read token. Its holder can already read this plan.
+/// - `413` over 1 MB, `428` no usable `If-Match`, `400` a document that
+///   cannot be read (with every problem), `412` a stale rev (with the current
+///   one). The same four as the browser's save.
+///
+/// The save itself is `db::save_blueprint_plan`'s compare-and-set, and
+/// nothing here is last-write-wins. The stored layout is spliced into the
+/// body first, which needs the stored text; that text is only used if it was
+/// read at exactly the rev `If-Match` names (anything else is a `412` on the
+/// spot). The compare-and-set then lands only if the plan is *still* at that
+/// rev, and every save moves the rev, so a layout that went stale between
+/// the read and the write can never be stored.
+///
+/// The answer is the design's validation shape (`validation()` in
+/// `Plan.dc.html`) plus `notes`: dangling wires and mismatches are reported,
+/// never refused.
+async fn put_plan_json(
+    token: BlueprintToken,
+    State(state): State<Arc<AppState>>,
+    Path((project, file)): Path<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Some(name) = file.strip_suffix(".json") else {
+        return not_found();
+    };
+    let Some(plan) =
+        db::get_blueprint_plan_by_name(&state.pool, token.owner, &project, name, token.reach).await
+    else {
+        return not_found();
+    };
+    if token.scope != TokenScope::Write {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            vec!["this token may read plans, not write them".into()],
+        );
+    }
+    let too_large = || {
+        json_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            vec!["the plan is larger than 1 MB".into()],
+        )
+    };
+    if body.len() > blueprint_doc::MAX_PAYLOAD {
+        return too_large();
+    }
+    let Some(if_rev) = if_match(&headers) else {
+        return json_error(
+            StatusCode::PRECONDITION_REQUIRED,
+            vec!["send If-Match with the rev from the GET's ETag".into()],
+        );
+    };
+    let Ok(text) = std::str::from_utf8(&body) else {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            vec!["the plan is not UTF-8".into()],
+        );
+    };
+    let body = match blueprint_doc::read_ai_body(text) {
+        Ok(body) => body,
+        Err(errors) => return json_error(StatusCode::BAD_REQUEST, errors),
+    };
+    if plan.rev != if_rev {
+        return stale(plan.rev);
+    }
+    let summary = blueprint_doc::summarize(&body.doc);
+    let problems = blueprint_doc::problem_list(&body.doc);
+    let had_layout = body.had_layout;
+    let merged = blueprint_doc::merge_layout(body, &plan.payload);
+    // With its layout back the plan must still be one the editor can save,
+    // or the owner's next edit would be the one refused.
+    if merged.text.len() > blueprint_doc::MAX_PAYLOAD {
+        return too_large();
+    }
+    let saved = db::save_blueprint_plan(
+        &state.pool,
+        plan.project_id,
+        plan.plan_id,
+        token.owner,
+        &merged.text,
+        if_rev,
+    )
+    .await;
+    match saved {
+        BlueprintSaveOutcome::Saved(rev) => with_etag(
+            StatusCode::OK,
+            rev,
+            serde_json::json!({
+                "rev": rev,
+                "nodes": summary.nodes,
+                "wires": summary.wires,
+                "dangling": summary.dangling,
+                "mismatches": summary.mismatch,
+                "problems": problems,
+                "notes": notes(had_layout, &merged),
+            }),
+        ),
+        BlueprintSaveOutcome::Stale(rev) => stale(rev),
+        BlueprintSaveOutcome::Missing => not_found(),
+    }
+}
+
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/api/blueprints/ai/", get(index))
@@ -281,7 +439,14 @@ pub fn router() -> Router<Arc<AppState>> {
             get(plan_outline),
         )
         // `{file}` is "<plan>.json"; see plan_json.
-        .route("/api/blueprints/ai/{project}/{file}", get(plan_json))
+        .route(
+            "/api/blueprints/ai/{project}/{file}",
+            // A little over the cap, so an oversized plan reaches the handler
+            // and gets its JSON 413 rather than the extractor's plain one.
+            get(plan_json)
+                .put(put_plan_json)
+                .layer(DefaultBodyLimit::max(blueprint_doc::MAX_PAYLOAD + 1024)),
+        )
 }
 
 #[cfg(test)]
@@ -848,6 +1013,418 @@ mod tests {
         assert_eq!(a.body, "# garden-sensor\nno plans yet\n");
     }
 
+    // ── The write ───────────────────────────────────────────────────────────
+
+    const SCRATCH_JSON: &str = "/api/blueprints/ai/drawingportfolio/scratch.json";
+    const FLOW_JSON: &str = "/api/blueprints/ai/drawingportfolio/request-flow.json";
+
+    /// Two machines and three wires: one sound, one mismatched, one dangling.
+    const TWO_MACHINES: &str = r#"{"v":1,"root":"main","graphs":{"main":{"nodes":{"fetch":{"kind":"machine","status":"done","in":{},"out":{"rows":"Vec<Row>","count":"usize"}},"render":{"kind":"machine","in":{"rows":"Vec<Row>","total":"String"},"out":{"html":"Html"}}},"wires":[["fetch.rows","render.rows"],["fetch.count","render.total"],["render.html","browser.page"]]}}}"#;
+
+    /// A PUT with whatever headers the case calls for.
+    async fn put_with(w: &World, uri: &str, headers: &[(&str, &str)], body: Vec<u8>) -> Answer {
+        let mut b = axum::http::Request::builder().method("PUT").uri(uri);
+        for (k, v) in headers {
+            b = b.header(*k, *v);
+        }
+        send(&w.app, b.body(axum::body::Body::from(body)).unwrap()).await
+    }
+
+    /// The AI's PUT: a bearer token, `If-Match` and a JSON body.
+    async fn ai_put(w: &World, uri: &str, token: &str, if_match: &str, body: &str) -> Answer {
+        put_with(
+            w,
+            uri,
+            &[
+                ("authorization", &format!("Bearer {token}")),
+                ("if-match", if_match),
+                ("content-type", "application/json"),
+            ],
+            body.as_bytes().to_vec(),
+        )
+        .await
+    }
+
+    /// A plan as it is stored right now: `(rev, text)`.
+    async fn stored(w: &World, plan: i64) -> (i64, String) {
+        let p = db::get_blueprint_plan(&w.pool, w.site, plan, w.owner)
+            .await
+            .expect("the plan is there");
+        (p.rev, p.payload)
+    }
+
+    #[tokio::test]
+    async fn test_a_write_token_at_the_current_rev_lands_and_answers_with_the_counts() {
+        let w = world().await;
+        let token = mint_as_owner(&w, "writer", "write", "").await;
+        let a = ai_put(&w, SCRATCH_JSON, &token, "\"1\"", TWO_MACHINES).await;
+        assert_eq!(a.status, StatusCode::OK, "{}", a.body);
+        assert_eq!(a.header("etag"), "\"2\"");
+        assert_eq!(a.header("access-control-allow-origin"), "");
+
+        let j = json(&a);
+        assert_eq!(j["rev"], 2);
+        assert_eq!(
+            (&j["nodes"], &j["wires"], &j["dangling"], &j["mismatches"]),
+            (&2.into(), &3.into(), &1.into(), &1.into())
+        );
+        // Each problem names its graph and wire, then why or which types.
+        assert_eq!(
+            j["problems"],
+            serde_json::json!([
+                { "kind": "mismatch", "graph": "main",
+                  "wire": ["fetch.count", "render.total"], "from": "usize", "to": "String" },
+                { "kind": "dangling", "graph": "main",
+                  "wire": ["render.html", "browser.page"], "why": "no node \"browser\"" },
+            ])
+        );
+        // The body had no layout; both machines were new and were placed.
+        assert_eq!(
+            j["notes"],
+            serde_json::json!(["placed beside the existing nodes: main/fetch, main/render"])
+        );
+
+        // It is stored, at the new rev, and the export gives the body back.
+        let (rev, text) = stored(&w, w.scratch).await;
+        assert_eq!(rev, 2);
+        assert!(text.starts_with(&TWO_MACHINES[..TWO_MACHINES.len() - 1]));
+        let back = ai(&w, SCRATCH_JSON, &token).await;
+        assert_eq!(back.body, TWO_MACHINES);
+        assert_eq!(back.header("etag"), "\"2\"");
+    }
+
+    #[tokio::test]
+    async fn test_the_same_put_again_is_a_412_with_the_current_rev_and_changes_nothing() {
+        let w = world().await;
+        let token = mint_as_owner(&w, "writer", "write", "").await;
+        let first = ai_put(&w, SCRATCH_JSON, &token, "\"1\"", TWO_MACHINES).await;
+        assert_eq!(first.status, StatusCode::OK);
+        let before = stored(&w, w.scratch).await;
+
+        let again = ai_put(&w, SCRATCH_JSON, &token, "\"1\"", EMPTY).await;
+        assert_eq!(again.status, StatusCode::PRECONDITION_FAILED);
+        assert_eq!(again.header("etag"), "\"2\"");
+        assert_eq!(json(&again)["rev"], 2);
+        assert_eq!(stored(&w, w.scratch).await, before);
+
+        // A rev from the future is no better than one from the past.
+        let ahead = ai_put(&w, SCRATCH_JSON, &token, "\"3\"", EMPTY).await;
+        assert_eq!(ahead.status, StatusCode::PRECONDITION_FAILED);
+        assert_eq!(json(&ahead)["rev"], 2);
+        assert_eq!(stored(&w, w.scratch).await, before);
+    }
+
+    const EMPTY: &str = r#"{"v":1,"root":"main","graphs":{"main":{"nodes":{},"wires":[]}}}"#;
+
+    #[tokio::test]
+    async fn test_a_read_token_is_refused_with_403_and_changes_nothing() {
+        let w = world().await;
+        let writer = mint_as_owner(&w, "writer", "write", "").await;
+        let reader = mint_as_owner(&w, "reader", "read", "").await;
+        // The same PUT lands for a write token.
+        let before = stored(&w, w.flow).await;
+        let a = ai_put(&w, FLOW_JSON, &reader, "\"1\"", TWO_MACHINES).await;
+        assert_eq!(a.status, StatusCode::FORBIDDEN, "{}", a.body);
+        assert_eq!(stored(&w, w.flow).await, before);
+        // 403 whatever else is wrong with the request: no rev, no body.
+        let bare = put_with(
+            &w,
+            FLOW_JSON,
+            &[("authorization", &format!("Bearer {reader}"))],
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(bare.status, StatusCode::FORBIDDEN);
+
+        let ok = ai_put(&w, FLOW_JSON, &writer, "\"1\"", TWO_MACHINES).await;
+        assert_eq!(ok.status, StatusCode::OK, "{}", ok.body);
+        assert_ne!(stored(&w, w.flow).await, before);
+    }
+
+    #[tokio::test]
+    async fn test_a_put_without_a_live_token_is_a_401_and_changes_nothing() {
+        let w = world().await;
+        let token = mint_as_owner(&w, "writer", "write", "").await;
+        let before = stored(&w, w.scratch).await;
+        let body = || TWO_MACHINES.as_bytes().to_vec();
+        for headers in [
+            vec![("if-match", "\"1\"")],
+            vec![
+                ("if-match", "\"1\""),
+                ("authorization", "Bearer bp_nonsense"),
+            ],
+            vec![("if-match", "\"1\""), ("authorization", "Bearer ")],
+            // The owner's session opens the editor's save, and not this.
+            vec![("if-match", "\"1\""), ("cookie", OWNER)],
+        ] {
+            let a = put_with(&w, SCRATCH_JSON, &headers, body()).await;
+            assert_eq!(a.status, StatusCode::UNAUTHORIZED, "{headers:?}");
+            // The same answer for a plan that is not there.
+            let missing = "/api/blueprints/ai/drawingportfolio/nope.json";
+            let b = put_with(&w, missing, &headers, body()).await;
+            assert_eq!((b.status, &b.body), (a.status, &a.body), "{headers:?}");
+        }
+        assert_eq!(stored(&w, w.scratch).await, before);
+
+        // A revoked token writes nothing either.
+        let id: i64 = sqlx::query_scalar("SELECT id FROM blueprint_tokens WHERE label = 'writer'")
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+        assert!(db::revoke_blueprint_token(&w.pool, id, w.owner).await);
+        let a = ai_put(&w, SCRATCH_JSON, &token, "\"1\"", TWO_MACHINES).await;
+        assert_eq!(a.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(stored(&w, w.scratch).await, before);
+    }
+
+    #[tokio::test]
+    async fn test_a_plan_scoped_write_token_is_a_404_on_another_plan() {
+        let w = world().await;
+        let token = mint_as_owner(&w, "scratch-only", "write", &w.scratch.to_string()).await;
+        // Its own plan takes the write.
+        let own = ai_put(&w, SCRATCH_JSON, &token, "\"1\"", TWO_MACHINES).await;
+        assert_eq!(own.status, StatusCode::OK, "{}", own.body);
+
+        let before = stored(&w, w.flow).await;
+        let other = ai_put(&w, FLOW_JSON, &token, "\"1\"", TWO_MACHINES).await;
+        assert_eq!(other.status, StatusCode::NOT_FOUND);
+        assert_eq!(stored(&w, w.flow).await, before);
+        // And it is the 404 a plan that does not exist gets.
+        let missing = "/api/blueprints/ai/drawingportfolio/nope.json";
+        let none = ai_put(&w, missing, &token, "\"1\"", TWO_MACHINES).await;
+        assert_eq!((none.status, &none.body), (other.status, &other.body));
+
+        // A read token scoped elsewhere is told 404 too, not 403: a PUT
+        // tells it nothing a GET would not.
+        let reader = mint_as_owner(&w, "scratch-reader", "read", &w.scratch.to_string()).await;
+        let a = ai_put(&w, FLOW_JSON, &reader, "\"1\"", TWO_MACHINES).await;
+        assert_eq!(a.status, StatusCode::NOT_FOUND);
+        // Without ".json" there is no such route to write to.
+        let bare = "/api/blueprints/ai/drawingportfolio/scratch";
+        let a = ai_put(&w, bare, &token, "\"2\"", TWO_MACHINES).await;
+        assert_eq!(a.status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn test_a_put_needs_if_match_a_readable_plan_and_under_1_mb() {
+        let w = world().await;
+        let token = mint_as_owner(&w, "writer", "write", "").await;
+        let bearer = format!("Bearer {token}");
+        let before = stored(&w, w.scratch).await;
+
+        // 428: no If-Match, or one that names no rev.
+        let a = put_with(
+            &w,
+            SCRATCH_JSON,
+            &[("authorization", &bearer)],
+            TWO_MACHINES.as_bytes().to_vec(),
+        )
+        .await;
+        assert_eq!(a.status, StatusCode::PRECONDITION_REQUIRED, "{}", a.body);
+        let a = ai_put(&w, SCRATCH_JSON, &token, "*", TWO_MACHINES).await;
+        assert_eq!(a.status, StatusCode::PRECONDITION_REQUIRED);
+
+        // 400, with every problem and not only the first.
+        let bad = r#"{"v":1,"root":"main","graphs":{"main":{"nodes":{"a":{"kind":"gizmo"},"1b":{"kind":"machine","status":"soon"}},"wires":[["a","b"]]}}}"#;
+        let a = ai_put(&w, SCRATCH_JSON, &token, "\"1\"", bad).await;
+        assert_eq!(a.status, StatusCode::BAD_REQUEST);
+        let errors = json(&a)["errors"].as_array().unwrap().clone();
+        assert!(errors.len() >= 4, "{errors:?}");
+        let a = ai_put(&w, SCRATCH_JSON, &token, "\"1\"", "{ not json").await;
+        assert_eq!(a.status, StatusCode::BAD_REQUEST);
+        assert!(json(&a)["errors"][0]
+            .as_str()
+            .unwrap()
+            .starts_with("not valid JSON"));
+
+        // 413: one byte over, answered in JSON by the handler.
+        let big = format!(
+            r#"{{"v":1,"root":"main","graphs":{{"main":{{"nodes":{{}},"wires":[]}}}},"x":"{}"}}"#,
+            "y".repeat(blueprint_doc::MAX_PAYLOAD)
+        );
+        let a = ai_put(&w, SCRATCH_JSON, &token, "\"1\"", &big).await;
+        assert_eq!(a.status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(json(&a)["errors"][0].as_str().unwrap().contains("1 MB"));
+
+        // A body just under the cap that the stored layout would push over
+        // it is refused as well: the editor could not save such a plan.
+        let room = blueprint_doc::MAX_PAYLOAD - 110;
+        let near = format!(
+            r#"{{"v":1,"root":"main","graphs":{{"main":{{"nodes":{{"a":{{"kind":"machine"}}}},"wires":[]}}}},"x":"{}"}}"#,
+            "y".repeat(room)
+        );
+        assert!(near.len() <= blueprint_doc::MAX_PAYLOAD);
+        let a = ai_put(&w, SCRATCH_JSON, &token, "\"1\"", &near).await;
+        assert_eq!(a.status, StatusCode::PAYLOAD_TOO_LARGE, "{}", near.len());
+
+        assert_eq!(stored(&w, w.scratch).await, before);
+    }
+
+    #[tokio::test]
+    async fn test_a_layout_in_the_body_is_ignored_and_the_answer_says_so() {
+        let w = world().await;
+        let token = mint_as_owner(&w, "writer", "write", "").await;
+        let (_, before) = stored(&w, w.flow).await;
+        let layout_before =
+            serde_json::from_str::<serde_json::Value>(&before).unwrap()["layout"].clone();
+        assert!(layout_before.as_object().unwrap().len() > 5);
+
+        // The export, with a layout of the AI's own that moves everything.
+        let export = ai(&w, FLOW_JSON, &token).await.body;
+        let body = format!(
+            r#"{},"layout":{{"main/router":[999,999],"main/ghost":[1,1]}}}}"#,
+            &export[..export.len() - 1]
+        );
+        let a = ai_put(&w, FLOW_JSON, &token, "\"1\"", &body).await;
+        assert_eq!(a.status, StatusCode::OK, "{}", a.body);
+        let notes = json(&a)["notes"].as_array().unwrap().clone();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].as_str().unwrap().contains("ignored"), "{notes:?}");
+
+        // Nothing moved, and nothing else changed: every stored position is
+        // the text it was, and the export reads as it did before the write.
+        let (rev, after) = stored(&w, w.flow).await;
+        assert_eq!(rev, 2);
+        let layout_after =
+            serde_json::from_str::<serde_json::Value>(&after).unwrap()["layout"].clone();
+        assert_eq!(layout_after, layout_before);
+        assert!(
+            after.contains(r#""main/router":[13, 5]"#),
+            "kept as its own bytes"
+        );
+        assert_eq!(ai(&w, FLOW_JSON, &token).await.body, export);
+    }
+
+    /// The Done-when line: after an AI write the canvas keeps every box where
+    /// it was, and the new nodes sit in a column beside them.
+    #[tokio::test]
+    async fn test_after_a_write_survivors_keep_their_place_and_new_nodes_get_a_column() {
+        let w = world().await;
+        let token = mint_as_owner(&w, "writer", "write", "").await;
+        let (_, before) = stored(&w, w.flow).await;
+        let was: serde_json::Value = serde_json::from_str(&before).unwrap();
+
+        // The AI's edit of the export: `exporter` goes, `render` becomes
+        // `paint`, and two machines arrive.
+        let mut doc: serde_json::Value =
+            serde_json::from_str(&ai(&w, FLOW_JSON, &token).await.body).unwrap();
+        let nodes = doc["graphs"]["main"]["nodes"].as_object_mut().unwrap();
+        assert!(nodes.remove("exporter").is_some());
+        let render = nodes.remove("render").expect("the demo has render");
+        nodes.insert("paint".into(), render);
+        nodes.insert(
+            "audit".into(),
+            serde_json::json!({ "kind": "machine", "in": { "event": "Event" }, "out": {} }),
+        );
+        nodes.insert(
+            "notify".into(),
+            serde_json::json!({ "kind": "machine", "note": "made up for this test" }),
+        );
+        let survivors: Vec<String> = nodes
+            .keys()
+            .filter(|n| !["paint", "audit", "notify"].contains(&n.as_str()))
+            .cloned()
+            .collect();
+        assert!(survivors.len() >= 5);
+
+        let a = ai_put(&w, FLOW_JSON, &token, "\"1\"", &doc.to_string()).await;
+        assert_eq!(a.status, StatusCode::OK, "{}", a.body);
+        let notes = json(&a)["notes"].to_string();
+        for placed in ["main/paint", "main/audit", "main/notify"] {
+            assert!(notes.contains(placed), "{notes}");
+        }
+        assert!(
+            notes.contains("dropped the stored position of 2 nodes"),
+            "{notes}"
+        );
+
+        let (_, after) = stored(&w, w.flow).await;
+        let now: serde_json::Value = serde_json::from_str(&after).unwrap();
+        for name in &survivors {
+            let key = format!("main/{name}");
+            assert_eq!(now["layout"][&key], was["layout"][&key], "{key} moved");
+        }
+        assert!(now["layout"].get("main/exporter").is_none());
+        assert!(now["layout"].get("main/render").is_none());
+
+        // Every box, measured as the canvas measures it.
+        let parsed = blueprint_doc::parse(&after).unwrap();
+        let boxes: Vec<(String, f64, f64, f64, f64)> = parsed.graphs["main"]
+            .nodes
+            .iter()
+            .map(|(name, node)| {
+                let at = &now["layout"][format!("main/{name}")];
+                let (bw, bh) = blueprint_doc::node_size(name, node, &parsed);
+                let x = at[0]
+                    .as_f64()
+                    .unwrap_or_else(|| panic!("{name} has no place"));
+                (name.clone(), x, at[1].as_f64().unwrap(), bw, bh)
+            })
+            .collect();
+        let new: Vec<_> = boxes
+            .iter()
+            .filter(|b| ["paint", "audit", "notify"].contains(&b.0.as_str()))
+            .collect();
+        assert_eq!(new.len(), 3);
+        for old in boxes.iter().filter(|b| survivors.contains(&b.0)) {
+            for n in &new {
+                assert!(n.1 >= old.1 + old.3, "{} is not right of {}", n.0, old.0);
+            }
+        }
+        for (i, a) in new.iter().enumerate() {
+            assert_eq!(a.1, new[0].1, "{} is in the one column", a.0);
+            for b in &new[i + 1..] {
+                let apart = a.2 + a.4 <= b.2 || b.2 + b.4 <= a.2;
+                assert!(apart, "{} overlaps {}", a.0, b.0);
+            }
+        }
+    }
+
+    /// A port's place among its keys is its row. What the AI sent is what is
+    /// stored, byte for byte, with only `layout` added after it.
+    #[tokio::test]
+    async fn test_the_stored_text_keeps_the_bodys_key_order_byte_for_byte() {
+        let w = world().await;
+        let token = mint_as_owner(&w, "writer", "write", "").await;
+        let body = r#"{"root":"main","graphs":{"main":{"wires":[],"nodes":{"zed":{"out":{"zz":"T","aa":"T","mm":"T"},"kind":"machine","in":{"q":"U","b":"U"},"x-note":{"b":1,"a":2}}}}},"v":1}"#;
+        let a = ai_put(&w, SCRATCH_JSON, &token, "\"1\"", body).await;
+        assert_eq!(a.status, StatusCode::OK, "{}", a.body);
+        let (_, text) = stored(&w, w.scratch).await;
+        assert_eq!(
+            text,
+            format!(
+                r#"{},"layout":{{"main/zed":[0,0]}}}}"#,
+                &body[..body.len() - 1]
+            )
+        );
+        // And the export hands the very same bytes back.
+        assert_eq!(ai(&w, SCRATCH_JSON, &token).await.body, body);
+    }
+
+    /// The open tab's poll is a page route. An AI write moves what it
+    /// answers, and no token opens it, a write token for that plan included.
+    #[tokio::test]
+    async fn test_the_rev_route_follows_an_ai_write_and_a_bearer_token_does_not_open_it() {
+        let w = world().await;
+        let token = mint_as_owner(&w, "writer", "write", "").await;
+        let uri = format!("/blueprints/{}/{}/rev", w.site, w.scratch);
+        let a = get_with(&w.app, &uri, &[("cookie", OWNER)]).await;
+        assert_eq!(a.status, StatusCode::OK);
+        assert_eq!(json(&a), serde_json::json!({ "rev": 1, "by": null }));
+
+        let put = ai_put(&w, SCRATCH_JSON, &token, "\"1\"", TWO_MACHINES).await;
+        assert_eq!(put.status, StatusCode::OK);
+        let a = get_with(&w.app, &uri, &[("cookie", OWNER)]).await;
+        assert_eq!(json(&a)["rev"], 2);
+
+        let a = ai(&w, &uri, &token).await;
+        assert_eq!(a.status, StatusCode::NOT_FOUND);
+        assert_eq!(a.body, "");
+        // By name, as the AI's own routes address it, there is no such page.
+        let a = ai(&w, "/blueprints/drawingportfolio/scratch/rev", &token).await;
+        assert_eq!(a.status, StatusCode::NOT_FOUND);
+    }
+
     /// The source of these routes names no cookie and no session extractor,
     /// and sets no CORS header.
     #[test]
@@ -855,7 +1432,7 @@ mod tests {
         let src = include_str!("blueprint_ai.rs");
         let code = &src[..src.find("#[cfg(test)]").unwrap()];
         let handlers = code.matches("async fn ").count();
-        assert_eq!(handlers, 4);
+        assert_eq!(handlers, 5);
         assert_eq!(code.matches("token: BlueprintToken,").count(), handlers);
         for banned in [
             "OptionalOwner(",

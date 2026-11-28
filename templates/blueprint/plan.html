@@ -6,13 +6,16 @@
    so a history snapshot of it would come back without its listeners. Back is
    a history miss and reloads the page. data-save and data-outline are the
    editor's two URLs; data-rev is the rev the page was rendered at, which the
-   first save sends as If-Match. #}
-{% block bp_attrs %}id="bp-app" data-mode="{% if editable %}edit{% else %}read{% endif %}" data-rev="{{ rev }}" data-save="{{ save_url }}" data-outline="{{ outline_url }}" hx-history="false"{% endblock %}
+   first save sends as If-Match. data-rev-url is where the tab asks, now and
+   then, whether an AI or another tab has saved a newer rev. #}
+{% block bp_attrs %}id="bp-app" data-mode="{% if editable %}edit{% else %}read{% endif %}" data-rev="{{ rev }}" data-save="{{ save_url }}" data-outline="{{ outline_url }}" data-rev-url="{{ rev_url }}" hx-history="false"{% endblock %}
 
 {% block bp_main %}
 <div class="bp-main">
-  {# The 412 banner. Its only action is Reload: there is no "keep mine" and
-     no retry, because either would overwrite the other writer's edit. #}
+  {# The "changed elsewhere" banner: shown after a 412, or when the tab's
+     poll finds a newer rev. Its only action is Reload: there is no "keep
+     mine" and no retry, because either would overwrite the other writer's
+     edit. The script rewrites the detail to say what, if anything, was lost. #}
   <div class="bp-banner" id="bp-banner" role="alert" hidden>
     <div class="bp-banner__text">
       <strong class="bp-banner__title">This plan changed elsewhere.</strong>

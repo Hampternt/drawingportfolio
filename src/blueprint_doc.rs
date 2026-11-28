@@ -1,7 +1,7 @@
 //! Blueprints: what a plan document is, on the server.
 //!
 //! The editor's model is `static/blueprint-model.js`. This is its server-side
-//! twin, and it does three things with a plan:
+//! twin, and this is what it does with a plan:
 //!
 //! - **Validate** a save. A document that cannot be read is refused with a
 //!   400 that names each problem. A dangling wire or a type mismatch is not a
@@ -13,9 +13,13 @@
 //!   from one [`Outline`], so they cannot disagree about a plan.
 //! - **Export** it for an AI: the same text with `layout` taken out
 //!   ([`export_without_layout`]).
+//! - **Take an AI's write**: the body without its `layout`, joined with the
+//!   stored one ([`read_ai_body`], [`merge_layout`]), which needs a node's
+//!   size ([`node_size`]) to place the nodes the AI added.
 //!
-//! It never rewrites a document. The route stores the text exactly as it
-//! arrived, and parsing here keeps key order ([`IndexMap`]), because a port's
+//! It never rewrites what is inside a document. The browser's save is stored
+//! exactly as it arrived; an AI's write has only its top-level `layout`
+//! replaced. Parsing here keeps key order ([`IndexMap`]), because a port's
 //! place among its keys is its row on the node.
 //!
 //! The two validators must agree on every document, or the editor saves plans
@@ -637,6 +641,289 @@ pub fn export_without_layout(payload: &str) -> Option<String> {
     serde_json::to_string(&top).ok()
 }
 
+// ── Node size ───────────────────────────────────────────────────────────────
+//
+// `measure()` in `static/blueprint-model.js`, width and height only. The
+// server needs it for one thing: giving a position to a node an AI added
+// without stacking it on its neighbours. The browser still does all the
+// drawing. The two must agree, or a placed node overlaps on the canvas;
+// `tests/fixtures/blueprint-node-sizes.json` holds the cases both run.
+//
+// The arithmetic is kept in the same order as the JavaScript, term for term:
+// both sides work in the same 64-bit floats, so the same order gives the same
+// box.
+
+const HEAD: f64 = 2.0;
+const PAD: f64 = 0.5;
+const ROW: f64 = 1.5;
+const NOTE_LH: f64 = 1.0;
+const NOTE_GAP: f64 = 0.375;
+const FOOT: f64 = 1.75;
+const BORDER: f64 = 0.0625;
+const MIN_W: f64 = 9.0;
+const CH: f64 = 0.45;
+const CH_TITLE: f64 = 0.4875;
+const CH_NOTE: f64 = 0.4125;
+const CH_BADGE: f64 = 0.4125;
+const EPS: f64 = 1e-9;
+
+/// A string's length as JavaScript counts it (UTF-16 units), which is what
+/// the model's widths are multiplied from.
+fn js_len(s: &str) -> usize {
+    s.encode_utf16().count()
+}
+
+fn ceil_u(x: f64) -> f64 {
+    (x - EPS).ceil()
+}
+
+/// How many lines `wrapWords(text, max)` makes of a note. Only the count is
+/// needed here: a word longer than a line is cut short there, never wrapped.
+fn wrapped_lines(text: &str, max: usize) -> usize {
+    let (mut lines, mut cur) = (0, 0);
+    for word in text.split_whitespace() {
+        let w = js_len(word);
+        if cur == 0 {
+            cur = w;
+        } else if cur + 1 + w <= max {
+            cur += 1 + w;
+        } else {
+            lines += 1;
+            cur = w;
+        }
+    }
+    lines + usize::from(cur > 0)
+}
+
+/// A node's box in u, `(width, height)`, as the canvas draws it.
+pub fn node_size(name: &str, n: &Node, doc: &Doc) -> (f64, f64) {
+    let longest = n
+        .out
+        .iter()
+        .chain(n.ins.iter())
+        .map(|(port, ty)| js_len(port) + 1 + js_len(ty))
+        .max()
+        .unwrap_or(0);
+    let port_w = 1.875 + longest as f64 * CH;
+    let status = n.status.as_deref().unwrap_or("");
+    let badge_w = if status.is_empty() {
+        0.0
+    } else {
+        1.4375 + js_len(status) as f64 * CH_BADGE
+    };
+    let icon_w = if n.kind != "machine" { 1.375 } else { 0.0 };
+    let title_w = 1.5
+        + icon_w
+        + js_len(name) as f64 * CH_TITLE
+        + if badge_w > 0.0 { 0.5 + badge_w } else { 0.0 };
+    let is_blueprint = n.kind == "blueprint";
+    let foot_w = if is_blueprint {
+        // The footer's own words, as `footText()` writes them.
+        let target = n.graph.as_ref().and_then(Value::as_str).unwrap_or("");
+        let foot = match doc.graphs.get(target) {
+            Some(sub) => format!("graph {target} · {} nodes", sub.nodes.len()),
+            None if target.is_empty() => "graph ? · missing".to_string(),
+            None => format!("graph {target} · missing"),
+        };
+        2.75 + (js_len(&foot) + 12) as f64 * CH_NOTE
+    } else {
+        0.0
+    };
+    let w = MIN_W.max(ceil_u(port_w.max(title_w).max(foot_w)));
+    let per_line = ((w - 1.5) / CH_NOTE + EPS).floor() as usize;
+    let note_lines = match n.note.as_deref() {
+        Some(note) if !note.is_empty() => wrapped_lines(note, per_line),
+        _ => 0,
+    };
+    let rows = (n.out.len() + n.ins.len()).max(1);
+    let raw = 2.0 * BORDER
+        + HEAD
+        + PAD
+        + rows as f64 * ROW
+        + PAD
+        + if note_lines > 0 {
+            note_lines as f64 * NOTE_LH + NOTE_GAP
+        } else {
+            0.0
+        }
+        + if is_blueprint { FOOT } else { 0.0 };
+    (w, ceil_u(raw))
+}
+
+// ── An AI's write: the layout stays the server's ────────────────────────────
+//
+// An AI never sees `layout` (the export leaves it out), so it cannot send a
+// meaningful one. On its write the server therefore owns the positions:
+//
+// - a `layout` in the body is ignored, and the answer says so;
+// - the stored layout is put back for every node that is still there;
+// - the position of a node that is gone is dropped;
+// - a node with no stored position (one the AI added, or renamed: layout is
+//   keyed by name) gets one, in a column to the right of its graph's boxes.
+//
+// Everything else in the body is stored as the text it arrived as. Only the
+// top level is parsed, as in the export, so nothing inside `graphs` can be
+// reordered: a port's place among its keys is its row.
+//
+// The browser never places a node when it loads a plan. Doing so would be a
+// save of its own, and the AI's next write would be refused with a 412.
+
+/// Space between the existing boxes and the column of new ones, in u.
+const PLACE_GAP_X: f64 = 3.0;
+/// Space between one new box and the next one under it, in u.
+const PLACE_GAP_Y: f64 = 2.0;
+
+/// The body of an AI's write, read and validated, `layout` already set aside.
+pub struct AiBody {
+    /// The top level, in the body's key order, without `layout`.
+    top: IndexMap<String, Box<RawValue>>,
+    /// Whether the body carried a `layout`, to be told it was ignored.
+    pub had_layout: bool,
+    pub doc: Doc,
+}
+
+/// Reads an AI's body. `Err` carries every problem, as [`parse`] does.
+///
+/// `layout` is taken out *before* validation: it is ignored whatever it
+/// holds, so a malformed one is not a reason to refuse the write.
+pub fn read_ai_body(text: &str) -> Result<AiBody, Vec<String>> {
+    let mut top: IndexMap<String, Box<RawValue>> = match serde_json::from_str(text) {
+        Ok(top) => top,
+        // Not JSON, or not an object. `parse` words both.
+        Err(_) => {
+            return Err(match parse(text) {
+                Err(errors) => errors,
+                Ok(_) => vec!["the plan must be a JSON object".into()],
+            })
+        }
+    };
+    let had_layout = top.shift_remove("layout").is_some();
+    let rest = serde_json::to_string(&top).map_err(|e| vec![format!("not a plan: {e}")])?;
+    Ok(AiBody {
+        top,
+        had_layout,
+        doc: parse(&rest)?,
+    })
+}
+
+/// What [`merge_layout`] made: the text to store, and what it did on the way.
+pub struct Merged {
+    pub text: String,
+    /// The layout keys ("graph/node") that were given a position, in order.
+    pub placed: Vec<String>,
+    /// How many stored positions belonged to nodes that are gone.
+    pub dropped: usize,
+}
+
+/// The stored `layout`, each position kept as the text it was stored as.
+fn stored_layout(stored: &str) -> IndexMap<String, Box<RawValue>> {
+    serde_json::from_str::<IndexMap<String, Box<RawValue>>>(stored)
+        .ok()
+        .and_then(|mut top| top.shift_remove("layout"))
+        .and_then(|layout| serde_json::from_str(layout.get()).ok())
+        .unwrap_or_default()
+}
+
+/// Joins an AI's body with the layout of the plan it replaces.
+///
+/// `stored` is the plan's text at the rev the write started from. The result
+/// is the body with a `layout` appended as its last key: the stored positions
+/// of the nodes that survive, in their stored order and as the bytes they
+/// were, then a position for each node that had none.
+///
+/// A new node goes in a column whose left edge is [`PLACE_GAP_X`] to the
+/// right of the widest reach of its graph's placed boxes, starting level with
+/// the topmost of them and stacking downward by each node's own height, so
+/// the new boxes overlap neither the old ones nor each other. In a graph with
+/// no placed box the column starts at the origin.
+pub fn merge_layout(body: AiBody, stored: &str) -> Merged {
+    let AiBody { mut top, doc, .. } = body;
+    let old = stored_layout(stored);
+
+    // Stored positions whose node is still there, untouched.
+    let mut layout: IndexMap<String, Box<RawValue>> = IndexMap::new();
+    let mut dropped = 0;
+    for (key, pos) in old {
+        let alive = key
+            .split_once('/')
+            .and_then(|(g, name)| {
+                doc.graphs
+                    .get(g)
+                    .map(|graph| graph.nodes.contains_key(name))
+            })
+            .unwrap_or(false);
+        // A position that is not two numbers cannot be kept: the node is
+        // placed again below rather than left where nothing can draw it.
+        if alive && serde_json::from_str::<(f64, f64)>(pos.get()).is_ok() {
+            layout.insert(key, pos);
+        } else {
+            dropped += 1;
+        }
+    }
+
+    let mut placed = Vec::new();
+    for (g, graph) in &doc.graphs {
+        // The right edge and the top of what is already placed in this graph.
+        let (mut right, mut top_y): (Option<f64>, Option<f64>) = (None, None);
+        for (name, node) in &graph.nodes {
+            let Some(pos) = layout.get(&format!("{g}/{name}")) else {
+                continue;
+            };
+            let (x, y): (f64, f64) = serde_json::from_str(pos.get()).unwrap_or((0.0, 0.0));
+            let edge = x + node_size(name, node, &doc).0;
+            right = Some(right.map_or(edge, |r: f64| r.max(edge)));
+            top_y = Some(top_y.map_or(y, |t: f64| t.min(y)));
+        }
+        let x = right.map_or(0.0, |r| r.ceil() + PLACE_GAP_X);
+        let mut y = top_y.map_or(0.0, f64::floor);
+        for (name, node) in &graph.nodes {
+            let key = format!("{g}/{name}");
+            if layout.contains_key(&key) {
+                continue;
+            }
+            let at = format!("[{},{}]", x as i64, y as i64);
+            layout.insert(
+                key.clone(),
+                RawValue::from_string(at).expect("two integers are JSON"),
+            );
+            placed.push(key);
+            y += node_size(name, node, &doc).1 + PLACE_GAP_Y;
+        }
+    }
+
+    let layout = serde_json::value::to_raw_value(&layout).expect("a map of raw JSON");
+    top.insert("layout".to_string(), layout);
+    Merged {
+        text: serde_json::to_string(&top).expect("a map of raw JSON"),
+        placed,
+        dropped,
+    }
+}
+
+/// Every dangling wire and mismatch, as the answer to an AI's write lists
+/// them: the shape of `validation()` in
+/// `docs/design/blueprint-planner/canvas/Plan.dc.html`. Each names its graph
+/// and its wire, then why it dangles or which two types differ.
+pub fn problem_list(doc: &Doc) -> Vec<Value> {
+    let mut problems = Vec::new();
+    for g in graph_order(doc) {
+        for w in check_graph(&doc.graphs[g]) {
+            if w.dangling() {
+                problems.push(serde_json::json!({
+                    "kind": "dangling", "graph": g, "wire": [w.a, w.b], "why": w.why,
+                }));
+            }
+            if w.mismatch {
+                problems.push(serde_json::json!({
+                    "kind": "mismatch", "graph": g, "wire": [w.a, w.b],
+                    "from": w.from_type, "to": w.to_type,
+                }));
+            }
+        }
+    }
+    problems
+}
+
 /// The document a new plan starts as: one empty root graph.
 pub const EMPTY_PLAN: &str =
     r#"{"v":1,"root":"main","graphs":{"main":{"nodes":{},"wires":[]}},"layout":{}}"#;
@@ -883,5 +1170,219 @@ mod tests {
         for bad in ["", "[]", "42", "null", "{", r#"{"v":1"#] {
             assert!(export_without_layout(bad).is_none(), "{bad:?}");
         }
+    }
+
+    // ── Node size ───────────────────────────────────────────────────────────
+
+    const SIZES: &str = include_str!("../tests/fixtures/blueprint-node-sizes.json");
+
+    /// The same cases `tests/js/blueprint-model.test.js` runs against
+    /// `measure()`. If the two disagree, a node the server placed overlaps
+    /// its neighbour on the canvas.
+    #[test]
+    fn test_node_size_agrees_with_the_model_on_the_shared_fixture() {
+        let fix: Value = serde_json::from_str(SIZES).unwrap();
+        let mut checked = 0;
+        for case in fix["docs"].as_array().unwrap() {
+            let doc = parse(&case["doc"].to_string()).expect("a fixture plan is valid");
+            for (g, graph) in &doc.graphs {
+                for (name, node) in &graph.nodes {
+                    let want = &case["sizes"][format!("{g}/{name}")];
+                    let (w, h) = node_size(name, node, &doc);
+                    assert_eq!(
+                        (Some(w), Some(h)),
+                        (want[0].as_f64(), want[1].as_f64()),
+                        "{}: {g}/{name}",
+                        case["name"]
+                    );
+                    checked += 1;
+                }
+            }
+            assert_eq!(
+                case["sizes"].as_object().unwrap().len(),
+                doc.graphs.values().map(|g| g.nodes.len()).sum::<usize>(),
+                "{}: a size for a node that is not there",
+                case["name"]
+            );
+        }
+        assert!(checked >= 20, "only {checked} nodes checked");
+    }
+
+    // ── An AI's write ───────────────────────────────────────────────────────
+
+    /// A stored plan: three boxes with positions, one wire.
+    const STORED: &str = r#"{"v":1,"root":"main","graphs":{"main":{"nodes":{"fetch":{"kind":"machine","in":{},"out":{"rows":"Vec<Row>"}},"render":{"kind":"machine","in":{"rows":"Vec<Row>"},"out":{"html":"Html"}},"cache":{"kind":"machine"}},"wires":[["fetch.rows","render.rows"]]}},"layout":{"main/fetch":[2,3],"main/render":[20.5,-4],"main/cache":[2,14]}}"#;
+
+    fn merged(body: &str, stored: &str) -> (Merged, Value) {
+        let m = merge_layout(read_ai_body(body).expect("a readable body"), stored);
+        let v: Value = serde_json::from_str(&m.text).expect("the merge writes JSON");
+        (m, v)
+    }
+
+    /// Every box of every graph as `(x, y, w, h)`, read back from a merged
+    /// text the way the canvas reads it.
+    fn boxes(text: &str) -> Vec<(String, f64, f64, f64, f64)> {
+        let doc = parse(text).expect("the merged text is a valid plan");
+        let v: Value = serde_json::from_str(text).unwrap();
+        let mut out = Vec::new();
+        for (g, graph) in &doc.graphs {
+            for (name, node) in &graph.nodes {
+                let key = format!("{g}/{name}");
+                let at = &v["layout"][&key];
+                let (w, h) = node_size(name, node, &doc);
+                let (x, y) = (
+                    at[0].as_f64().expect("placed"),
+                    at[1].as_f64().expect("placed"),
+                );
+                out.push((key, x, y, w, h));
+            }
+        }
+        out
+    }
+
+    fn overlap(a: &(String, f64, f64, f64, f64), b: &(String, f64, f64, f64, f64)) -> bool {
+        a.1 < b.1 + b.3 && b.1 < a.1 + a.3 && a.2 < b.2 + b.4 && b.2 < a.2 + a.4
+    }
+
+    #[test]
+    fn test_a_write_that_changes_no_node_keeps_the_stored_layout_as_it_was() {
+        let body = export_without_layout(STORED).unwrap();
+        let (m, v) = merged(&body, STORED);
+        assert!(m.placed.is_empty() && m.dropped == 0);
+        // The same text comes back: nothing inside was touched, and layout
+        // is last, where the editor writes it.
+        assert_eq!(m.text, STORED);
+        assert_eq!(v["layout"]["main/render"], serde_json::json!([20.5, -4]));
+    }
+
+    #[test]
+    fn test_a_layout_in_the_body_is_ignored_even_a_malformed_one() {
+        let moved = STORED.replace(r#""main/fetch":[2,3]"#, r#""main/fetch":[900,900]"#);
+        let body = read_ai_body(&moved).unwrap();
+        assert!(body.had_layout);
+        assert_eq!(merge_layout(body, STORED).text, STORED);
+
+        // Ignored means ignored: a layout no plan could store is not a
+        // reason to refuse the write.
+        let junk = STORED.replace(
+            r#""layout":{"main/fetch":[2,3],"main/render":[20.5,-4],"main/cache":[2,14]}"#,
+            r#""layout":"wherever""#,
+        );
+        assert_ne!(junk, STORED);
+        let body = read_ai_body(&junk).unwrap();
+        assert!(body.had_layout);
+        assert_eq!(merge_layout(body, STORED).text, STORED);
+
+        assert!(
+            !read_ai_body(&export_without_layout(STORED).unwrap())
+                .unwrap()
+                .had_layout
+        );
+    }
+
+    #[test]
+    fn test_a_body_that_is_not_a_plan_is_refused_with_every_problem() {
+        let errs = read_ai_body("{ nope").err().unwrap();
+        assert!(errs[0].starts_with("not valid JSON"), "{errs:?}");
+        assert!(read_ai_body("[1, 2]").is_err());
+        let errs = read_ai_body(
+            r#"{"v":1,"root":"main","graphs":{"main":{"nodes":{"a":{"kind":"gizmo"},"1b":{"kind":"machine"}},"wires":[]}}}"#,
+        )
+        .err()
+        .unwrap();
+        assert_eq!(errs.len(), 2, "{errs:?}");
+    }
+
+    #[test]
+    fn test_gone_nodes_lose_their_positions_and_new_ones_get_a_column_to_the_right() {
+        // The AI drops `cache`, renames `render` to `paint` and adds two
+        // machines, one of them tall.
+        let body = r#"{"v":1,"root":"main","graphs":{"main":{"nodes":{"fetch":{"kind":"machine","in":{},"out":{"rows":"Vec<Row>"}},"paint":{"kind":"machine","in":{"rows":"Vec<Row>"},"out":{"html":"Html"}},"parse":{"kind":"machine","in":{"a":"A","b":"B","c":"C"},"out":{"d":"D"},"note":"a new one"},"store":{"kind":"machine"}},"wires":[["fetch.rows","paint.rows"]]}}}"#;
+        let (m, v) = merged(body, STORED);
+
+        // The survivor is where it was; the gone and the renamed are gone.
+        assert_eq!(v["layout"]["main/fetch"], serde_json::json!([2, 3]));
+        assert!(v["layout"].get("main/cache").is_none());
+        assert!(v["layout"].get("main/render").is_none());
+        assert_eq!(m.dropped, 2);
+        assert_eq!(m.placed, ["main/paint", "main/parse", "main/store"]);
+
+        let all = boxes(&m.text);
+        assert_eq!(all.len(), 4, "every node has a position");
+        let fetch = all.iter().find(|b| b.0 == "main/fetch").unwrap();
+        let new: Vec<_> = all.iter().filter(|b| b.0 != "main/fetch").collect();
+        for b in &new {
+            assert!(b.1 > fetch.1 + fetch.3, "{} is right of the rest", b.0);
+            assert_eq!(b.1, new[0].1, "{} is in the one column", b.0);
+        }
+        for (i, a) in all.iter().enumerate() {
+            for b in &all[i + 1..] {
+                assert!(!overlap(a, b), "{} overlaps {}", a.0, b.0);
+            }
+        }
+        // The column starts level with the topmost box that stayed.
+        assert_eq!(new[0].2, 3.0);
+    }
+
+    #[test]
+    fn test_the_column_clears_the_widest_box_not_only_the_rightmost_corner() {
+        // `wide` starts left of `far` but reaches further right.
+        let stored = r#"{"v":1,"root":"main","graphs":{"main":{"nodes":{"wide":{"kind":"machine","in":{"payload":"HashMap<String, Vec<Option<Row>>>"}},"far":{"kind":"machine"}},"wires":[]}},"layout":{"main/wide":[10,0],"main/far":[12,20]}}"#;
+        let body = r#"{"v":1,"root":"main","graphs":{"main":{"nodes":{"wide":{"kind":"machine","in":{"payload":"HashMap<String, Vec<Option<Row>>>"}},"far":{"kind":"machine"},"added":{"kind":"machine"}},"wires":[]}}}"#;
+        let (m, _) = merged(body, stored);
+        let all = boxes(&m.text);
+        let added = all.iter().find(|b| b.0 == "main/added").unwrap();
+        for b in all.iter().filter(|b| b.0 != "main/added") {
+            assert!(added.1 >= b.1 + b.3, "added is right of {}", b.0);
+            assert!(!overlap(added, b));
+        }
+    }
+
+    #[test]
+    fn test_each_graph_gets_its_own_column_and_an_empty_one_starts_at_the_origin() {
+        let stored = r#"{"v":1,"root":"main","graphs":{"main":{"nodes":{"a":{"kind":"machine"}},"wires":[]}},"layout":{"main/a":[40,40],"gone/x":[1,1],"nonsense":[1,1]}}"#;
+        let body = r#"{"v":1,"root":"main","graphs":{"main":{"nodes":{"a":{"kind":"machine"},"sub":{"kind":"blueprint","graph":"inner"}},"wires":[]},"inner":{"nodes":{"p":{"kind":"machine"},"q":{"kind":"machine"}},"wires":[]}}}"#;
+        let (m, v) = merged(body, stored);
+        assert_eq!(m.dropped, 2, "a key for no graph, and one that is no key");
+        assert_eq!(v["layout"]["inner/p"], serde_json::json!([0, 0]));
+        assert_eq!(v["layout"]["inner/q"][0], 0);
+        assert!(v["layout"]["inner/q"][1].as_f64().unwrap() > 0.0);
+        assert!(v["layout"]["main/sub"][0].as_f64().unwrap() > 49.0);
+        let all = boxes(&m.text);
+        for (i, a) in all.iter().enumerate() {
+            for b in all[i + 1..].iter().filter(|b| b.0[..4] == a.0[..4]) {
+                assert!(!overlap(a, b), "{} overlaps {}", a.0, b.0);
+            }
+        }
+    }
+
+    /// A port's place among its keys is its row, and an AI may add keys the
+    /// server does not model. None of it may move.
+    #[test]
+    fn test_the_merge_keeps_the_bodys_text_and_key_order_outside_layout() {
+        let graphs = r#"{"main":{"wires":[],"nodes":{"zed":{"out":{"zz":"T","aa":"T","mm":"T"},"x-claude":{"b":1,"a":2},"kind":"machine","in":{"q":"U","b":"U"}}}}}"#;
+        let body = format!(r#"{{"root":"main","x-top":[3, 1,  2],"graphs":{graphs},"v":1}}"#);
+        let (m, _) = merged(&body, STORED);
+        assert_eq!(
+            m.text,
+            format!(
+                r#"{{"root":"main","x-top":[3, 1,  2],"graphs":{graphs},"v":1,"layout":{{"main/zed":[0,0]}}}}"#
+            )
+        );
+    }
+
+    #[test]
+    fn test_problem_list_names_the_graph_the_wire_and_the_reason() {
+        let doc = parse(DEMO).unwrap();
+        let problems = problem_list(&doc);
+        let s = summarize(&doc);
+        assert_eq!(problems.len(), s.dangling + s.mismatch);
+        let dangling = problems.iter().find(|p| p["kind"] == "dangling").unwrap();
+        assert_eq!(dangling["graph"], "main");
+        assert_eq!(dangling["wire"].as_array().unwrap().len(), 2);
+        assert!(dangling["why"].as_str().unwrap().starts_with("no "));
+        let mismatch = problems.iter().find(|p| p["kind"] == "mismatch").unwrap();
+        assert!(mismatch["from"].is_string() && mismatch["to"].is_string());
+        assert_ne!(mismatch["from"], mismatch["to"]);
     }
 }

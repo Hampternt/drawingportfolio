@@ -406,5 +406,26 @@ function canvasMeasure(name, n, doc) {
   eq(g2.graphs.main.wires, [['a.out', 'b.in'], ['c.out', 'a.in']], 'both wired');
 }
 
+// ── Node sizes, against the fixture the server is pinned to as well ─────────
+// On an AI's write the server places the nodes the AI added, using its own
+// copy of this arithmetic (node_size in src/blueprint_doc.rs). Both run the
+// same cases, so a placed node cannot overlap its neighbour on the canvas.
+{
+  const SIZES = JSON.parse(fs.readFileSync(join(__dirname, '..', 'fixtures', 'blueprint-node-sizes.json'), 'utf8'));
+  let n = 0;
+  SIZES.docs.forEach((c) => {
+    eq(M.validate(c.doc), [], c.name + ' is a valid plan');
+    const seen = [];
+    Object.keys(c.doc.graphs).forEach((g) => Object.keys(c.doc.graphs[g].nodes).forEach((name) => {
+      const m = M.measure(name, c.doc.graphs[g].nodes[name], c.doc);
+      eq([m.w, m.h], c.sizes[g + '/' + name], c.name + ': ' + g + '/' + name + ' is the size the server expects');
+      seen.push(g + '/' + name);
+      n++;
+    }));
+    eq(Object.keys(c.sizes).sort(), seen.sort(), c.name + ': a size for every node and no other');
+  });
+  ok(n >= 20, 'the shared size fixture covered ' + n + ' nodes');
+}
+
 console.log((fails ? fails + ' FAILED, ' : '') + checks + ' checks' + (fails ? '' : ', all passed'));
 process.exitCode = fails ? 1 : 0;

@@ -643,7 +643,6 @@ pub struct BlueprintTokenRow {
 /// A plan the AI asked for by name, with the ids a save will need.
 #[derive(Debug, Clone)]
 pub struct BlueprintNamedPlan {
-    #[allow(dead_code)] // the AI's save addresses the plan by its ids (slice S5)
     pub project_id: i64,
     pub plan_id: i64,
     pub name: String,

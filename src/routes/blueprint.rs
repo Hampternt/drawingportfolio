@@ -197,6 +197,8 @@ struct PlanTemplate {
     save_url: String,
     /// Where the editor fetches the outline from after a save.
     outline_url: String,
+    /// Where the open tab asks whether the plan changed elsewhere.
+    rev_url: String,
     summary: Summary,
     doc_json: String,
     outline: Outline,
@@ -303,6 +305,7 @@ async fn plan_page(
             editable: true,
             save_url: format!("/api/blueprints/{pid}/{plid}"),
             outline_url: format!("/blueprints/{pid}/{plid}/outline"),
+            rev_url: format!("/blueprints/{pid}/{plid}/rev"),
             summary: outline.summary,
             doc_json: script_safe(&plan.payload),
             outline,
@@ -474,9 +477,37 @@ async fn outline_fragment(
     .into_response()
 }
 
+/// `GET /blueprints/{project}/{plan}/rev`: the plan's rev right now, for the
+/// open tab's poll. It is how a tab learns that an AI (or another tab) saved
+/// this plan: a rev newer than its own shows the "changed elsewhere" banner.
+///
+/// Cookie auth like every page here, and a `404` to anyone but the owner. A
+/// bearer token does not open it. `by` is who saved that rev; it is `null`
+/// until the revision history (slice S6) records it.
+///
+/// `no-store`: an answer from a cache would be a rev from the past, which is
+/// the one thing this route must never say.
+async fn plan_rev(
+    OptionalOwner(owner): OptionalOwner,
+    State(state): State<Arc<AppState>>,
+    Path((project, plan)): Path<(String, String)>,
+) -> Response {
+    let (Some(owner), Some(pid), Some(plid)) = (owner, path_id(&project), path_id(&plan)) else {
+        return not_found();
+    };
+    let Some(plan) = db::get_blueprint_plan(&state.pool, pid, plid, owner).await else {
+        return not_found();
+    };
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(serde_json::json!({ "rev": plan.rev, "by": null })),
+    )
+        .into_response()
+}
+
 /// The rev an `If-Match` header names: `14`, `"14"` or `W/"14"`. Anything
 /// else, `*` included, is no rev at all, and the save is refused with 428.
-fn if_match(headers: &HeaderMap) -> Option<i64> {
+pub(super) fn if_match(headers: &HeaderMap) -> Option<i64> {
     let raw = headers.get(header::IF_MATCH)?.to_str().ok()?.trim();
     let raw = raw.strip_prefix("W/").unwrap_or(raw);
     let raw = raw
@@ -486,11 +517,11 @@ fn if_match(headers: &HeaderMap) -> Option<i64> {
     raw.parse::<i64>().ok().filter(|n| *n > 0)
 }
 
-fn json_error(status: StatusCode, errors: Vec<String>) -> Response {
+pub(super) fn json_error(status: StatusCode, errors: Vec<String>) -> Response {
     (status, Json(serde_json::json!({ "errors": errors }))).into_response()
 }
 
-fn with_etag(status: StatusCode, rev: i64, body: serde_json::Value) -> Response {
+pub(super) fn with_etag(status: StatusCode, rev: i64, body: serde_json::Value) -> Response {
     (status, [(header::ETAG, format!("\"{rev}\""))], Json(body)).into_response()
 }
 
@@ -565,6 +596,7 @@ pub fn router() -> Router<Arc<AppState>> {
             "/blueprints/{project}/{plan}/outline",
             get(outline_fragment),
         )
+        .route("/blueprints/{project}/{plan}/rev", get(plan_rev))
         .route(
             "/api/blueprints/{project}/{plan}",
             // A little over the cap, so an oversized plan reaches the handler
@@ -1324,6 +1356,51 @@ mod tests {
             (1, DEMO_PLAN),
             "nothing was written"
         );
+    }
+
+    /// The open tab's poll. It is a page route: the owner's cookie or a 404.
+    #[tokio::test]
+    async fn test_the_rev_route_answers_the_owner_and_is_404_to_everyone_else() {
+        let w = world().await;
+        let uri = format!("/blueprints/{}/{}/rev", w.pid, w.plid);
+        let resp = w.app.clone().oneshot(get(&uri, Some(OWNER))).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        // An answer from a cache would be a rev from the past.
+        assert_eq!(resp.headers()["cache-control"], "no-store");
+        let (_, _, body) = send(&w.app, get(&uri, Some(OWNER))).await;
+        assert_eq!(json(&body), serde_json::json!({ "rev": 1, "by": null }));
+
+        // It follows a save.
+        let save = format!("/api/blueprints/{}/{}", w.pid, w.plid);
+        let (status, _, _) = send(
+            &w.app,
+            put(&save, Some(OWNER), Some("1"), blueprint_doc::EMPTY_PLAN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, _, body) = send(&w.app, get(&uri, Some(OWNER))).await;
+        assert_eq!(json(&body)["rev"], 2);
+
+        // Signed out, a granted admin, a member: a 404 with nothing in it,
+        // never a redirect to the login page.
+        for cookie in [None, Some(ADMIN), Some(MEMBER)] {
+            let (status, location, body) = send(&w.app, get(&uri, cookie)).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{cookie:?}");
+            assert_eq!((location.as_str(), body.as_str()), ("", ""), "{cookie:?}");
+        }
+        // The owner, at a plan that is not there, or an id that is no id.
+        for wrong in [
+            format!("/blueprints/{}/999999/rev", w.pid),
+            format!("/blueprints/999999/{}/rev", w.plid),
+            "/blueprints/abc/1/rev".to_string(),
+        ] {
+            let (status, _, _) = send(&w.app, get(&wrong, Some(OWNER))).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{wrong}");
+        }
+        // The plan page tells the editor where to ask.
+        let page = format!("/blueprints/{}/{}", w.pid, w.plid);
+        let (_, _, body) = send(&w.app, get(&page, Some(OWNER))).await;
+        assert!(body.contains(&format!(r#"data-rev-url="{uri}""#)));
     }
 
     #[test]
