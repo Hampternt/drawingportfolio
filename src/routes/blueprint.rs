@@ -21,6 +21,11 @@
 //!   owner's user id as well, so an id that is not theirs behaves exactly like
 //!   one that does not exist.
 //!
+//! Every accepted save is kept as a revision (`blueprint_revisions`, written
+//! by `db::save_blueprint_plan` in the save's own transaction). The History
+//! tab lists them, and a revert is one more save: the owner's, with
+//! `If-Match`, landing as a new rev.
+//!
 //! The demo is a committed file loaded with `include_str!`. It is never
 //! seeded into the database, so it cannot be edited by anyone.
 //!
@@ -1690,7 +1695,7 @@ mod tests {
             );
             assert!(html.contains(&url), "{url}");
         }
-        assert!(!html.contains(&format!("/revert/3\"")));
+        assert!(!html.contains("/revert/3\""));
 
         // The plan page carries the same list in its third tab, and tells the
         // editor where to fetch it again.
