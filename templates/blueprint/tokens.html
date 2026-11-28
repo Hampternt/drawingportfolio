@@ -41,7 +41,7 @@
     </div>
     <div class="bp-mint__foot">
       <button type="submit" class="hm-btn hm-btn--primary">Mint token</button>
-      <span class="bp-form__hint">The token is shown once, on the next page. Only its hash is kept. The AI routes are rate limited at nginx.</span>
+      <span class="bp-form__hint">The token is shown once, on the next page. Only its hash is kept. The AI routes are rate limited at nginx, and every write an AI lands is kept in the plan's History, where it can be reverted.</span>
     </div>
     {% if !error.is_empty() %}<p class="bp-form__error" id="bp-mint-error" role="alert">{{ error }}</p>{% endif %}
   </form>

@@ -265,7 +265,6 @@ impl FromRequestParts<Arc<AppState>> for OptionalOwner {
 /// happened, and nothing the request sent.
 pub struct BlueprintToken {
     /// The token's row id: who wrote, for the revision history.
-    #[allow(dead_code)] // read by the AI's write and its revision (slices S5 and S6)
     pub id: i64,
     pub label: String,
     pub scope: TokenScope,

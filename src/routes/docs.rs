@@ -72,7 +72,7 @@ const SECTIONS: &[Section] = &[
 
 /// Migration files for the site's database (`migrations/`) and the drinks
 /// games' own (`drinkinggame/migrations/`). Pinned to the `.sql` files.
-const SITE_MIGRATIONS: usize = 26;
+const SITE_MIGRATIONS: usize = 27;
 const DRINKS_MIGRATIONS: usize = 3;
 const MIGRATIONS: usize = SITE_MIGRATIONS + DRINKS_MIGRATIONS;
 

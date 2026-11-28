@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO blueprint_revisions\n            (plan_id, rev, payload, author, token_id, token_label, reverted_rev,\n             nodes, wires, dangling, mismatches)\n         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 11
+    },
+    "nullable": []
+  },
+  "hash": "3fc117e8163e4e1a1b6dc90fe6dff592db4354a216c96f085a2e30831fc85587"
+}

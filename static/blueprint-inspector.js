@@ -26,6 +26,7 @@
   function create(rootEl, M, api) {
     var box = rootEl.querySelector('#bp-inspector');
     var outlineWrap = rootEl.querySelector('#bp-outline-wrap');
+    var historyWrap = rootEl.querySelector('#bp-history-wrap');
     var tabs = Array.prototype.slice.call(rootEl.querySelectorAll('[data-bp-tab]'));
     var current = null;   // the machine shown
     var error = '';       // the last refusal, until the next edit succeeds
@@ -45,6 +46,7 @@
     function setTab(t) {
       box.hidden = t !== 'inspect';
       outlineWrap.hidden = t !== 'outline';
+      if (historyWrap) historyWrap.hidden = t !== 'history';
       tabs.forEach(function (b) { b.setAttribute('aria-pressed', b.dataset.bpTab === t ? 'true' : 'false'); });
     }
     tabs.forEach(function (b) { b.addEventListener('click', function () { setTab(b.dataset.bpTab); }); });

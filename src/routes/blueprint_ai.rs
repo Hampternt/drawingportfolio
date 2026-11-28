@@ -31,7 +31,7 @@ use crate::{
     blueprint_doc::{self, Outline},
     db,
     middleware::BlueprintToken,
-    models::{BlueprintNamedPlan, BlueprintSaveOutcome, PlanReach, TokenScope},
+    models::{BlueprintAuthor, BlueprintNamedPlan, BlueprintSaveOutcome, PlanReach, TokenScope},
     AppState,
 };
 use askama::Template;
@@ -420,6 +420,12 @@ async fn put_plan_json(
         token.owner,
         &merged.text,
         if_rev,
+        // The token's id, and its label as it reads today: the revision
+        // keeps both, so the history names it even after a revoke.
+        &BlueprintAuthor::Token {
+            id: token.id,
+            label: token.label.clone(),
+        },
     )
     .await;
     match saved {
@@ -823,7 +829,16 @@ mod tests {
         let w = world().await;
         let token = mint_as_owner(&w, "reader", "read", "").await;
         assert_eq!(
-            db::save_blueprint_plan(&w.pool, w.site, w.scratch, w.owner, ODD, 1).await,
+            db::save_blueprint_plan(
+                &w.pool,
+                w.site,
+                w.scratch,
+                w.owner,
+                ODD,
+                1,
+                &BlueprintAuthor::Browser
+            )
+            .await,
             BlueprintSaveOutcome::Saved(2)
         );
         let a = ai(
@@ -880,7 +895,16 @@ mod tests {
         let token = mint_as_owner(&w, "reader", "read", "").await;
         let uri = "/api/blueprints/ai/drawingportfolio/scratch.json";
         assert_eq!(ai(&w, uri, &token).await.header("etag"), r#""1""#);
-        db::save_blueprint_plan(&w.pool, w.site, w.scratch, w.owner, ODD, 1).await;
+        db::save_blueprint_plan(
+            &w.pool,
+            w.site,
+            w.scratch,
+            w.owner,
+            ODD,
+            1,
+            &BlueprintAuthor::Browser,
+        )
+        .await;
         assert_eq!(ai(&w, uri, &token).await.header("etag"), r#""2""#);
     }
 
@@ -901,7 +925,16 @@ mod tests {
             },"wires":[["feed.page","respond.body"],["feed.posts","store.posts"]]},
             "db":{"nodes":{"pool":{"kind":"machine","status":"planned","out":{"conn":"Conn"}}},"wires":[]}
         },"layout":{}}"#;
-        db::save_blueprint_plan(&w.pool, w.site, w.scratch, w.owner, doc, 1).await;
+        db::save_blueprint_plan(
+            &w.pool,
+            w.site,
+            w.scratch,
+            w.owner,
+            doc,
+            1,
+            &BlueprintAuthor::Browser,
+        )
+        .await;
         let a = ai(
             &w,
             "/api/blueprints/ai/drawingportfolio/scratch/outline.md",
@@ -1433,12 +1466,16 @@ mod tests {
         let uri = format!("/blueprints/{}/{}/rev", w.site, w.scratch);
         let a = get_with(&w.app, &uri, &[("cookie", OWNER)]).await;
         assert_eq!(a.status, StatusCode::OK);
-        assert_eq!(json(&a), serde_json::json!({ "rev": 1, "by": null }));
+        assert_eq!(json(&a)["rev"], 1);
 
         let put = ai_put(&w, SCRATCH_JSON, &token, "\"1\"", TWO_MACHINES).await;
         assert_eq!(put.status, StatusCode::OK);
         let a = get_with(&w.app, &uri, &[("cookie", OWNER)]).await;
-        assert_eq!(json(&a)["rev"], 2);
+        // The banner's "saved by": the token, by its label.
+        assert_eq!(
+            json(&a),
+            serde_json::json!({ "rev": 2, "by": "the AI token writer" })
+        );
 
         let a = ai(&w, &uri, &token).await;
         assert_eq!(a.status, StatusCode::NOT_FOUND);
@@ -1446,6 +1483,57 @@ mod tests {
         // By name, as the AI's own routes address it, there is no such page.
         let a = ai(&w, "/blueprints/drawingportfolio/scratch/rev", &token).await;
         assert_eq!(a.status, StatusCode::NOT_FOUND);
+    }
+
+    /// End to end: an AI's write shows in the plan's History under its
+    /// token's label, with its counts; a refused write leaves no row; and
+    /// revoking the token afterwards does not change what the history says.
+    #[tokio::test]
+    async fn test_an_ai_write_is_in_the_history_under_its_tokens_label() {
+        let w = world().await;
+        let token = mint_as_owner(&w, "claude-laptop", "write", "").await;
+        let history = format!("/blueprints/{}/{}/history", w.site, w.scratch);
+        let a = get_with(&w.app, &history, &[("cookie", OWNER)]).await;
+        assert_eq!(a.status, StatusCode::OK);
+        assert!(a.body.contains("1 revision ") && !a.body.contains("claude-laptop"));
+
+        let put = ai_put(&w, SCRATCH_JSON, &token, "\"1\"", TWO_MACHINES).await;
+        assert_eq!(put.status, StatusCode::OK);
+        // The same PUT again is stale: a 412, and no revision.
+        let again = ai_put(&w, SCRATCH_JSON, &token, "\"1\"", TWO_MACHINES).await;
+        assert_eq!(again.status, StatusCode::PRECONDITION_FAILED);
+
+        let listed = |body: &str| {
+            assert!(body.contains("2 revisions"), "{body}");
+            assert_eq!(body.matches("claude-laptop").count(), 1);
+            assert!(body.contains(r#"<span class="bp-badge bp-badge--building">AI</span>"#));
+            assert!(body.contains("2 machines · 3 wires · 1 dangling · 1 mismatch"));
+        };
+        listed(&get_with(&w.app, &history, &[("cookie", OWNER)]).await.body);
+        // The row holds the token's id, so it is the token that is named.
+        let revs = db::list_blueprint_revisions(&w.pool, w.site, w.scratch, w.owner).await;
+        let id = db::list_blueprint_tokens(&w.pool, w.owner).await[0].id;
+        assert_eq!(
+            revs[0].author,
+            BlueprintAuthor::Token {
+                id,
+                label: "claude-laptop".into()
+            }
+        );
+
+        // Revoked: the token is dead, the history reads the same.
+        let revoke = format!("/blueprints/tokens/{id}/revoke");
+        let a = post_form(&w.app, &revoke, Some(OWNER), "").await;
+        assert_eq!(a.status, StatusCode::SEE_OTHER);
+        let dead = ai_put(&w, SCRATCH_JSON, &token, "\"2\"", EMPTY).await;
+        assert_eq!(dead.status, StatusCode::UNAUTHORIZED);
+        listed(&get_with(&w.app, &history, &[("cookie", OWNER)]).await.body);
+
+        // No token opens the history, a live write token included.
+        let other = mint_as_owner(&w, "other", "write", "").await;
+        let a = ai(&w, &history, &other).await;
+        assert_eq!(a.status, StatusCode::NOT_FOUND);
+        assert_eq!(a.body, "");
     }
 
     /// The source of these routes names no cookie and no session extractor,

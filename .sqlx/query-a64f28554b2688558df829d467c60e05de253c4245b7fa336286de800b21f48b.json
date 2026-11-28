@@ -1,0 +1,20 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT r.payload as \"payload!\"\n           FROM blueprint_revisions r\n           JOIN blueprint_plans pl ON pl.id = r.plan_id\n           JOIN blueprint_projects p ON p.id = pl.project_id\n           WHERE r.plan_id = ? AND r.rev = ? AND pl.project_id = ? AND p.user_id = ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "payload!",
+        "ordinal": 0,
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "a64f28554b2688558df829d467c60e05de253c4245b7fa336286de800b21f48b"
+}

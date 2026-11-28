@@ -7,8 +7,9 @@
    a history miss and reloads the page. data-save and data-outline are the
    editor's two URLs; data-rev is the rev the page was rendered at, which the
    first save sends as If-Match. data-rev-url is where the tab asks, now and
-   then, whether an AI or another tab has saved a newer rev. #}
-{% block bp_attrs %}id="bp-app" data-mode="{% if editable %}edit{% else %}read{% endif %}" data-rev="{{ rev }}" data-save="{{ save_url }}" data-outline="{{ outline_url }}" data-rev-url="{{ rev_url }}" hx-history="false"{% endblock %}
+   then, whether an AI or another tab has saved a newer rev. data-history is
+   the History tab's fragment, fetched again after each save. #}
+{% block bp_attrs %}id="bp-app" data-mode="{% if editable %}edit{% else %}read{% endif %}" data-rev="{{ rev }}" data-save="{{ save_url }}" data-outline="{{ outline_url }}" data-rev-url="{{ rev_url }}" data-history="{{ history_url }}" hx-history="false"{% endblock %}
 
 {% block bp_main %}
 <div class="bp-main">
@@ -71,11 +72,12 @@
   </div>
   {% include "blueprint/partials/keys.html" %}
 </div>
-<aside class="bp-side" aria-label="Selected machine and outline">
+<aside class="bp-side" aria-label="Selected machine, outline and history">
   {% if editable %}
   <div class="bp-tabs" role="group" aria-label="Side panel">
     <button type="button" class="bp-tab" data-bp-tab="inspect" aria-pressed="false">Inspect</button>
     <button type="button" class="bp-tab" data-bp-tab="outline" aria-pressed="true">Outline</button>
+    <button type="button" class="bp-tab" data-bp-tab="history" aria-pressed="false">History</button>
   </div>
   <div class="bp-inspector" id="bp-inspector" hidden>
     <p class="bp-inspector__none">Select a machine on the canvas to edit its name, ports, status and note.</p>
@@ -89,6 +91,15 @@
   <div class="bp-side__outline" id="bp-outline-wrap">
     {% include "blueprint/partials/outline.html" %}
   </div>
+  {% if editable %}
+  {# The History tab. A revert is an ordinary save with If-Match, sent by
+     blueprint-app.js, which reloads the page when it lands. The message line
+     sits outside #bp-history so a refresh of the list does not wipe it. #}
+  <div class="bp-side__history" id="bp-history-wrap" hidden>
+    <p class="bp-history__msg" id="bp-history-msg" role="alert"></p>
+    {{ history|safe }}
+  </div>
+  {% endif %}
 </aside>
 {% endblock %}
 

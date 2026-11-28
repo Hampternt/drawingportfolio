@@ -54,6 +54,7 @@
     // goes out as If-Match on every save.
     var rev = Number(rootEl.dataset.rev) || 0;
     var saveUrl = rootEl.dataset.save || '', outlineUrl = rootEl.dataset.outline || '';
+    var historyUrl = rootEl.dataset.history || '';
     // Where this tab asks whether the plan changed elsewhere. Only an editing
     // tab asks: the demo and a read-only view have nothing to protect.
     var revUrl = editable ? (rootEl.dataset.revUrl || '') : '';
@@ -668,7 +669,8 @@
     // the strength of a request merely having left.
     var gone = false;        // destroyed: answers no longer touch the page
     var waiters = [];        // settle() callers, resolved when nothing is pending
-    var outlineSeq = 0;      // only the newest outline fetch may land
+    var fragSeq = {};        // per fragment: only the newest fetch may land
+    var reverting = false;   // a revert is settling or in the air
 
     function setSave(state, text) {
       if (!saveEl || gone) return;
@@ -737,7 +739,7 @@
           // navigation must not write onto the next page's rail.
           var railRev = rootEl.querySelector('.bp-rail__plan[aria-current="page"] .bp-rail__rev');
           if (railRev && !gone) railRev.textContent = 'rev ' + rev;
-          if (!gone) refreshOutline();
+          if (!gone) { refreshOutline(); refreshHistory(); }
           if (dirty) { save(keepalive); return; }
           setSave('saved', 'saved · rev ' + rev);
           wake(false);
@@ -856,23 +858,97 @@
     }
     if (revUrl) pollTimer = setInterval(poll, 15000);
 
-    // The outline beside the canvas is the server's rendering, so it is
-    // fetched again after each save rather than drawn a second time here.
-    // Saves back to back fetch it twice; only the newer answer lands.
-    function refreshOutline() {
-      if (!outlineUrl || !rootEl.querySelector('#bp-outline')) return;
-      var mine = ++outlineSeq;
-      fetch(outlineUrl, { credentials: 'same-origin' }).then(function (res) {
+    // The outline and the history beside the canvas are the server's
+    // rendering, so each is fetched again after a save rather than drawn a
+    // second time here. Saves back to back fetch them twice; only the newer
+    // answer lands. `id` is the element the fragment replaces.
+    function refreshFragment(url, id) {
+      if (!url || !rootEl.querySelector('#' + id)) return;
+      var mine = fragSeq[id] = (fragSeq[id] || 0) + 1;
+      fetch(url, { credentials: 'same-origin' }).then(function (res) {
         return res.ok ? res.text() : null;
       }).then(function (html) {
-        var now = rootEl.querySelector('#bp-outline');
-        if (!html || !now || gone || mine !== outlineSeq) return;
+        var now = rootEl.querySelector('#' + id);
+        if (!html || !now || gone || mine !== fragSeq[id]) return;
         var t = document.createElement('template');
         t.innerHTML = html.trim();
-        var fresh = t.content.querySelector('#bp-outline');
+        var fresh = t.content.querySelector('#' + id);
         if (fresh) now.replaceWith(fresh);
       }).catch(function () {});
     }
+    function refreshOutline() { refreshFragment(outlineUrl, 'bp-outline'); }
+    function refreshHistory() { refreshFragment(historyUrl, 'bp-history'); }
+
+    // ── Reverting to an earlier revision ─────────────────────────────────────
+    // A revert is a save like any other: it sends If-Match with this tab's
+    // rev and lands as a new rev. So it obeys the one-in-flight rule too. It
+    // first waits for this tab's own edits to be saved, then holds `inFlight`
+    // for as long as its request is out, which keeps both the autosave and
+    // the poll away: a poll that asked mid-revert would see the revert's own
+    // rev as "changed elsewhere". When it lands the page reloads onto the
+    // restored plan.
+    function historyMsg(text) {
+      var m = rootEl.querySelector('#bp-history-msg');
+      if (m) m.textContent = text;
+    }
+
+    function revert(url, toRev) {
+      if (!url || reverting || paused || gone) return;
+      reverting = true;
+      historyMsg('');
+      settle(4000).then(function () {
+        if (gone || paused) { reverting = false; return; }
+        if (dirty || inFlight) {
+          reverting = false;
+          historyMsg('This tab has changes it could not save yet, so nothing was reverted. Try again once it says saved.');
+          return;
+        }
+        inFlight = true;
+        editable = false;
+        setSave('pending', 'reverting to rev ' + toRev + '…');
+        fetch(url, {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'If-Match': '"' + rev + '"' },
+        }).then(function (res) {
+          return res.json().catch(function () { return null; }).then(function (j) { return { res: res, j: j }; });
+        }).then(function (r) {
+          var res = r.res, j = r.j;
+          if (res.ok && j && typeof j.rev === 'number') {
+            // Still "in flight" until the reload replaces this page, so
+            // nothing saves or polls in between. Not unsaved, though: the
+            // page must leave without asking.
+            paused = true;
+            if (!gone) location.reload();
+            return;
+          }
+          inFlight = false;
+          reverting = false;
+          editable = true;
+          if (res.status === 412) { pause(j && j.rev, j && j.by, 'clean'); return; }
+          setSave('saved', 'saved · rev ' + rev);
+          if (res.status === 404) {
+            // The row moved on (a run of browser saves carried it to a newer
+            // rev) or the plan is gone. Show what there is now.
+            refreshHistory();
+            historyMsg('That revision is no longer in the history. The list has been refreshed.');
+            return;
+          }
+          historyMsg('The revert did not go through. Nothing changed; try again.');
+        }).catch(function () {
+          inFlight = false;
+          reverting = false;
+          editable = true;
+          setSave('saved', 'saved · rev ' + rev);
+          historyMsg('The revert did not go through (offline?). Nothing changed; try again.');
+        });
+      });
+    }
+    // Delegated: the history list is replaced after every save.
+    rootEl.addEventListener('click', function (e) {
+      var b = e.target.closest ? e.target.closest('[data-bp-revert]') : null;
+      if (b && rootEl.contains(b)) revert(b.dataset.bpRevert, b.dataset.bpRevertRev);
+    });
 
     // The page is going away (closing, reloading, a link htmx does not
     // boost): send what is not saved through the normal path, as keepalive.
