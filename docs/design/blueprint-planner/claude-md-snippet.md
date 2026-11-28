@@ -4,10 +4,10 @@ This repo has a plan drawn as a canvas of machines, ports and wires. Read it
 before designing anything, and edit it when what you built differs from it,
 so the plan stays true.
 
-- **Where:** `https://portfolio.dblo.net/api/blueprints/ai/<project>/<plan>`.
-  Replace `<project>` and `<plan>` with this repo's names;
-  `GET https://portfolio.dblo.net/api/blueprints/ai/` lists what the token
-  reaches.
+- **Where:** everything is under
+  `https://portfolio.dblo.net/api/blueprints/ai`, written `…` below.
+  `GET …/` lists the projects and plans the token reaches; put this repo's
+  names where `<project>` and `<plan>` stand.
 - **Token:** in the environment variable `BLUEPRINTS_TOKEN` (kept in `.env`,
   never committed). Send it as a header, `Authorization: Bearer
   $BLUEPRINTS_TOKEN`, and never in a URL. A `401` means the token is wrong or

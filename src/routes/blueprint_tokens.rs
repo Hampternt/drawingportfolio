@@ -497,6 +497,79 @@ mod tests {
         }
     }
 
+    /// Every address the snippet gives is one the server answers. An AI
+    /// follows the text literally, so a path that is not a route sends it
+    /// hunting: the first version gave `…/<project>/<plan>` as "where", which
+    /// is a 404, and left `…` standing for a prefix it never named.
+    #[tokio::test]
+    async fn test_every_url_in_the_snippet_is_a_route_that_answers() {
+        let w = world().await;
+        let token = mint_as_owner(&w, "reader", "read", "").await;
+        let bearer = format!("Bearer {token}");
+
+        // The code spans, with a span broken across two lines joined up.
+        let spans: Vec<String> = SNIPPET
+            .split('`')
+            .skip(1)
+            .step_by(2)
+            .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect();
+
+        // The base is written out once, and `…` is said to stand for it.
+        let full: Vec<&String> = spans.iter().filter(|s| s.contains("https://")).collect();
+        assert_eq!(full.len(), 1, "one full URL, the base: {full:?}");
+        let base = full[0]
+            .strip_prefix("https://portfolio.dblo.net")
+            .expect("the base is on the site");
+        assert_eq!(base, "/api/blueprints/ai");
+        assert!(SNIPPET.contains("written `…` below"));
+
+        let mut asked = Vec::new();
+        for span in &spans {
+            let address = span
+                .strip_prefix("GET ")
+                .or_else(|| span.strip_prefix("PUT "))
+                .unwrap_or(span);
+            let Some(rest) = address.strip_prefix('…') else {
+                continue;
+            };
+            // The one bare `…` is where the snippet says what it stands for.
+            if rest.is_empty() {
+                continue;
+            }
+            assert!(
+                rest.starts_with('/'),
+                "`{span}` is not a path under the base"
+            );
+            let uri = format!("{base}{rest}")
+                .replace("<project>", "drawingportfolio")
+                .replace("<plan>", "request-flow");
+            let a = get_with(&w.app, &uri, &[("authorization", &bearer)]).await;
+            assert_eq!(a.status, StatusCode::OK, "`{span}` asks for {uri}");
+            asked.push(uri);
+        }
+        asked.sort();
+        asked.dedup();
+        assert_eq!(
+            asked,
+            [
+                "/api/blueprints/ai/",
+                "/api/blueprints/ai/drawingportfolio/outline.md",
+                "/api/blueprints/ai/drawingportfolio/request-flow.json",
+                "/api/blueprints/ai/drawingportfolio/request-flow/outline.md",
+            ],
+            "the snippet names all four addresses and nothing else"
+        );
+
+        // No `…` outside a code span either, where the loop would not see it.
+        let prose: String = SNIPPET.split('`').step_by(2).collect();
+        assert!(!prose.contains('…'));
+        // The control for the 404 this replaces: the plan with no suffix.
+        let bare = format!("{base}/drawingportfolio/request-flow");
+        let a = get_with(&w.app, &bare, &[("authorization", &bearer)]).await;
+        assert_eq!(a.status, StatusCode::NOT_FOUND);
+    }
+
     #[tokio::test]
     async fn test_owner_gets_the_panel_with_the_form_and_every_plan_to_choose() {
         let w = world().await;
