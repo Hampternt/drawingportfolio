@@ -46,5 +46,5 @@ INSERT INTO blueprint_plans (project_id, name, payload, rev)
 INSERT INTO blueprint_revisions (plan_id, rev, payload, author, created_at, updated_at)
   SELECT pl.id, pl.rev, pl.payload, 'browser', pl.updated_at, pl.updated_at
   FROM blueprint_plans pl
-  WHERE NOT EXISTS (SELECT 1 FROM blueprint_revisions r WHERE r.plan_id = pl.id);
+  WHERE NOT EXISTS (SELECT 1 FROM blueprint_revisions r WHERE r.plan_id = pl.id AND r.rev = pl.rev);
 COMMIT;

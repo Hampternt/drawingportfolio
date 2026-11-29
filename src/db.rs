@@ -227,8 +227,8 @@ pub async fn run_migrations(pool: &DbPool) {
 
     // Migration 027: a plan's revisions, plus the backfill of each existing
     // plan's current state as its first one. The table is CREATE ... IF NOT
-    // EXISTS and the backfill inserts only for a plan that has no revision
-    // yet, so a second boot changes nothing.
+    // EXISTS and the backfill inserts only for a plan with no revision at its
+    // current rev, so a second boot changes nothing.
     sqlx::query(include_str!("../migrations/027_blueprint_revisions.sql"))
         .execute(pool)
         .await
@@ -670,8 +670,21 @@ pub async fn delete_collection(pool: &DbPool, id: i64) -> bool {
 /// (`normalize_tags` is applied once, at the form/PATCH edge) — this function
 /// does not re-normalize. `false` if the post does not exist; the `tags`
 /// table gains no new row in that case.
+/// A transaction that takes SQLite's write lock as it opens, for a function
+/// that reads and then writes. A plain (deferred) transaction reads under a
+/// shared lock and then asks for the write lock; if another connection holds
+/// it then, SQLite fails the upgrade at once with "database is locked", the
+/// busy timeout notwithstanding. `BEGIN IMMEDIATE` waits for the lock (up to
+/// the busy timeout) instead, so a read-then-write never fails because
+/// something else, an AI saving a plan say, was writing at that moment.
+async fn begin_immediate(
+    pool: &DbPool,
+) -> Result<sqlx::Transaction<'static, sqlx::Sqlite>, sqlx::Error> {
+    pool.begin_with("BEGIN IMMEDIATE").await
+}
+
 pub async fn set_post_tags(pool: &DbPool, post_id: i64, tags: &[String]) -> bool {
-    let mut tx = match pool.begin().await {
+    let mut tx = match begin_immediate(pool).await {
         Ok(tx) => tx,
         Err(_) => return false,
     };
@@ -866,7 +879,7 @@ pub struct PostUrls {
 }
 
 pub async fn delete_post_and_get_urls(pool: &DbPool, id: i64) -> Option<PostUrls> {
-    let mut tx = pool.begin().await.ok()?;
+    let mut tx = begin_immediate(pool).await.ok()?;
 
     let row = sqlx::query!(
         "SELECT image_url, webp_url, avif_url FROM posts WHERE id = ?",
@@ -1191,7 +1204,7 @@ pub async fn save_challenge(pool: &DbPool, id: &str, state_json: &str, expires_a
 }
 
 pub async fn take_challenge(pool: &DbPool, id: &str) -> Option<AuthChallengeState> {
-    let mut tx = pool.begin().await.ok()?;
+    let mut tx = begin_immediate(pool).await.ok()?;
 
     let row = sqlx::query_as!(AuthChallengeState,
         r#"SELECT id as "id!", state_json as "state_json!" FROM auth_challenge_state WHERE id = ? AND expires_at > datetime('now')"#,
@@ -1338,7 +1351,7 @@ pub async fn insert_food_item(
 /// over of the single-user behaviour, and the one place where members can
 /// affect each other's experience. Restricting it is a pack 4 question.
 pub async fn delete_food_item(pool: &DbPool, id: i64) -> Option<String> {
-    let mut tx = pool.begin().await.ok()?;
+    let mut tx = begin_immediate(pool).await.ok()?;
 
     let row = sqlx::query!("SELECT image_url FROM food_items WHERE id = ?", id)
         .fetch_optional(&mut *tx)
@@ -1853,7 +1866,7 @@ pub async fn create_recipe_from_slot(
     user: UserId,
 ) -> Option<i64> {
     let uid = user.get();
-    let mut tx = pool.begin().await.ok()?;
+    let mut tx = begin_immediate(pool).await.ok()?;
     let rows = sqlx::query!(
         "SELECT food_item_id, grams FROM meal_entries WHERE date = ? AND slot = ? AND user_id = ?",
         date,
@@ -2212,7 +2225,7 @@ pub async fn get_task_images(pool: &DbPool) -> Vec<TaskImage> {
 /// (Tasks are deleted explicitly rather than via ON DELETE CASCADE so the
 /// behavior doesn't depend on the connection's foreign_keys pragma.)
 pub async fn delete_task_image(pool: &DbPool, id: i64) -> Option<String> {
-    let mut tx = pool.begin().await.ok()?;
+    let mut tx = begin_immediate(pool).await.ok()?;
 
     let row = sqlx::query!("SELECT image_url FROM task_images WHERE id = ?", id)
         .fetch_optional(&mut *tx)
@@ -4263,6 +4276,36 @@ mod tests {
         run_migrations(&pool).await; // third boot: nothing more
         assert_eq!(bp_revisions(&pool, old).await, filled);
         assert_eq!(bp_revisions(&pool, busy).await, before);
+    }
+
+    /// A plan that has revisions, but none at its current rev (saved by a
+    /// binary from before 027, after a rollback), gets its current state as
+    /// a revision at that rev, so the history has a "before" for the next
+    /// write; and still only once.
+    #[tokio::test]
+    async fn test_the_backfill_fills_a_plan_saved_without_a_revision() {
+        let pool = test_pool().await;
+        let p = bp_project(&pool, "site", OWNER).await;
+        let id = bp_plan(&pool, p, "flow", OWNER).await;
+        assert_eq!(bp_revisions(&pool, id).await.len(), 1, "rev 1, at creation");
+        // Two saves the way the S1–S3 binary made them: the plan only.
+        for _ in 0..2 {
+            sqlx::query("UPDATE blueprint_plans SET payload = ?, rev = rev + 1 WHERE id = ?")
+                .bind(ONE_MACHINE)
+                .bind(id)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        run_migrations(&pool).await;
+        let revs = bp_revisions(&pool, id).await;
+        assert_eq!(revs.len(), 2, "{revs:?}");
+        assert!(
+            revs.contains(&(3, "browser".to_string(), ONE_MACHINE.to_string())),
+            "{revs:?}"
+        );
+        run_migrations(&pool).await;
+        assert_eq!(bp_revisions(&pool, id).await, revs);
     }
 
     /// Migration 015 seeds exactly one owner, and the partial unique index is
@@ -7385,5 +7428,82 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    /// Why the read-then-write functions open with `BEGIN IMMEDIATE`. A
+    /// deferred transaction that has read holds a shared lock; when another
+    /// connection is committing (it holds the write lock and waits for that
+    /// shared lock to clear), the first one's write cannot wait without a
+    /// deadlock, so SQLite fails it at once, busy timeout or not. Opened with
+    /// `begin_immediate`, the same read-then-write takes the write lock
+    /// first and both land.
+    #[tokio::test]
+    async fn test_a_read_then_write_survives_a_concurrent_writer_only_when_immediate() {
+        use sqlx::Connection;
+        let (pool, path) = file_pool("immediate").await;
+        let url = format!("sqlite:{}", path.display());
+        let other_writer = |url: String| {
+            tokio::spawn(async move {
+                let mut b = sqlx::SqliteConnection::connect(&url).await.unwrap();
+                sqlx::query("BEGIN IMMEDIATE").execute(&mut b).await?;
+                sqlx::query("UPDATE users SET name = name")
+                    .execute(&mut b)
+                    .await?;
+                sqlx::query("COMMIT").execute(&mut b).await.map(|_| ())
+            })
+        };
+
+        // Deferred: read, let the other writer reach its commit, then write.
+        let mut a = pool.begin().await.unwrap();
+        sqlx::query("SELECT COUNT(*) FROM users")
+            .fetch_one(&mut *a)
+            .await
+            .unwrap();
+        let b = other_writer(url.clone());
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let write = sqlx::query("UPDATE users SET name = name")
+            .execute(&mut *a)
+            .await;
+        assert!(write.is_err(), "the control: deferred fails at once");
+        drop(a);
+        b.await.unwrap().unwrap();
+
+        // Immediate: the same, and both land.
+        let mut a = begin_immediate(&pool).await.unwrap();
+        sqlx::query("SELECT COUNT(*) FROM users")
+            .fetch_one(&mut *a)
+            .await
+            .unwrap();
+        let b = other_writer(url.clone());
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        sqlx::query("UPDATE users SET name = name")
+            .execute(&mut *a)
+            .await
+            .unwrap();
+        a.commit().await.unwrap();
+        b.await.unwrap().unwrap();
+
+        pool.close().await;
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// The six functions that read and then write in one transaction open it
+    /// with `begin_immediate`.
+    #[test]
+    fn test_the_read_then_write_transactions_begin_immediate() {
+        let src = include_str!("db.rs");
+        for f in [
+            "set_post_tags",
+            "delete_post_and_get_urls",
+            "take_challenge",
+            "delete_food_item",
+            "create_recipe_from_slot",
+            "delete_task_image",
+        ] {
+            let at = src.find(&format!("pub async fn {f}(")).expect(f);
+            let body = &src[at..at + src[at..].find("\n}\n").unwrap()];
+            assert!(body.contains("begin_immediate(pool)"), "{f}");
+            assert!(!body.contains("pool.begin()"), "{f}");
+        }
     }
 }

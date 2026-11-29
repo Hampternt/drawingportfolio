@@ -56,12 +56,16 @@ CREATE TABLE IF NOT EXISTS blueprint_revisions (
     UNIQUE (plan_id, rev)
 );
 
--- The backfill: a plan that has no revision at all gets its current state as
--- its first one, so the first AI edit after this migration still has a
--- "before" to revert to. It is dated by the plan's own last save. A plan that
--- already has any revision is left alone, which is what makes a second boot
--- change nothing.
+-- The backfill: a plan with no revision at its current rev gets its current
+-- state as one, so the next AI edit still has a "before" to revert to. That
+-- is every plan from before this migration, and also a plan saved by an
+-- older binary after it ran (a rollback): it has revisions, but none of its
+-- current state. It is dated by the plan's own last save. In normal running
+-- every save writes its revision in its own transaction, so on every boot
+-- after the first this inserts nothing.
 INSERT INTO blueprint_revisions (plan_id, rev, payload, author, created_at, updated_at)
 SELECT pl.id, pl.rev, pl.payload, 'browser', pl.updated_at, pl.updated_at
 FROM blueprint_plans pl
-WHERE NOT EXISTS (SELECT 1 FROM blueprint_revisions r WHERE r.plan_id = pl.id);
+WHERE NOT EXISTS (
+    SELECT 1 FROM blueprint_revisions r WHERE r.plan_id = pl.id AND r.rev = pl.rev
+);
