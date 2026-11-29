@@ -951,13 +951,20 @@
       // "in flight" until then, so nothing saves or polls in between; not
       // unsaved, though, so the page leaves without asking. A navigation
       // the owner started meanwhile goes instead of the reload.
+      function release() {
+        var w = waiters;
+        waiters = [];
+        w.forEach(function (f) { f(); });
+      }
+
       function landed() {
         paused = true;
-        if (gone) return;
+        // Left already (Back): nothing to reload, but a request waiting on
+        // this revert (a delete's question, say) goes now, not at settle's
+        // 4 s timeout.
+        if (gone) { release(); return; }
         if (waiters.length) {
-          var w = waiters;
-          waiters = [];
-          w.forEach(function (f) { f(); });
+          release();
           // If that navigation does not replace this page (an error answer,
           // no network), nothing would: reload onto the restored plan then.
           var after = function () {
