@@ -410,7 +410,7 @@ function canvasMeasure(name, n, doc) {
 // The two rules blueprint-app.js's poll() runs on. They are what keeps the
 // owner from being shown "changed elsewhere" for their own save.
 {
-  const idle = { visible: true, gone: false, paused: false, inFlight: false, polling: false, dirty: false, rev: 14 };
+  const idle = { visible: true, attached: true, gone: false, paused: false, inFlight: false, polling: false, dirty: false, rev: 14 };
   const but = (o) => Object.assign({}, idle, o);
 
   ok(M.mayPoll(idle), 'a visible, idle tab asks');
@@ -420,6 +420,8 @@ function canvasMeasure(name, n, doc) {
   ok(!M.mayPoll(but({ polling: true })), 'nor while a question is already out');
   ok(!M.mayPoll(but({ paused: true })), 'nor once the banner is up');
   ok(!M.mayPoll(but({ gone: true })), 'nor after teardown');
+  ok(!M.mayPoll(but({ attached: false })), 'nor once its canvas has left the page (Back from htmx history)');
+  ok(!M.mayPoll(but({ attached: undefined })), 'and a state that does not say counts as left');
 
   eq(M.pollVerdict(idle, 14, 15), 'clean', 'a newer rev with nothing unsaved loses nothing');
   eq(M.pollVerdict(but({ dirty: true }), 14, 15), 'lost', 'a newer rev over unsent edits loses them');
@@ -431,6 +433,7 @@ function canvasMeasure(name, n, doc) {
   eq(M.pollVerdict(but({ rev: 15 }), 14, 16), '', 'even if it names a rev newer still: the next poll will say');
   eq(M.pollVerdict(but({ paused: true }), 14, 15), '', 'nothing after the banner is up');
   eq(M.pollVerdict(but({ gone: true }), 14, 15), '', 'nothing after teardown');
+  eq(M.pollVerdict(but({ attached: false }), 14, 15), '', 'nothing once its canvas has left the page');
   eq(M.pollVerdict(idle, 14, undefined), '', 'an answer with no rev is no news');
   eq(M.pollVerdict(idle, 14, '15'), '', 'nor one whose rev is not a number');
 }

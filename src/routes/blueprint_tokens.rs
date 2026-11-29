@@ -16,9 +16,12 @@
 //! - It answers with the page itself, never a redirect. A redirect would have
 //!   to carry the token in its URL, which ends up in the browser's history
 //!   and in the access log.
-//! - The answer is `Cache-Control: no-store`, and the page sets
+//! - The answer is `Cache-Control: no-store`, and so is the panel's GET
+//!   (whose document the mint's answer is swapped into), and the page sets
 //!   `hx-history="false"`, so neither the browser's cache nor htmx's history
-//!   snapshot keeps a copy.
+//!   snapshot keeps a copy. `static/blueprint-tokens.js` removes the token on
+//!   `pagehide`, for a browser that keeps the page in its back/forward cache
+//!   anyway.
 //! - Only the token's SHA-256 is stored, so no later page can show it.
 //! - Nothing here logs it.
 
@@ -190,8 +193,13 @@ async fn tokens_page(
     let Some(owner) = owner else {
         return not_found();
     };
-    page(&state, owner, None, error_text(q.error.as_deref()))
-        .await
+    // `no-store` here as well as on the mint: the mint's answer is swapped
+    // into the document this GET loaded, so this is the response a browser
+    // asks about when deciding to keep the page in its back/forward cache.
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        page(&state, owner, None, error_text(q.error.as_deref())).await,
+    )
         .into_response()
 }
 
@@ -764,6 +772,12 @@ mod tests {
         assert_eq!(a.body.matches(&token).count(), 1, "shown exactly once");
         assert!(a.body.contains("laptop-claude is ready"));
         assert!(a.body.contains("bp-minted__once"));
+        // The page the mint is swapped into is no-store too, and its script
+        // takes the token off the page before the browser can freeze it.
+        let page = get_with(&w.app, PAGE, &[("cookie", OWNER)]).await;
+        assert_eq!(page.header("cache-control"), "no-store");
+        let js = include_str!("../../static/blueprint-tokens.js");
+        assert!(js.contains("'pagehide'") && js.contains("'.bp-minted'"));
 
         // The row: the hash and the 8-character prefix, and the token nowhere.
         let (prefix, hash): (String, String) =

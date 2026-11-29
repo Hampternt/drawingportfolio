@@ -2,10 +2,18 @@
 
 {% block title %}AI access · Blueprints{% endblock %}
 
-{# hx-history="false": right after a mint this page holds a token. htmx
-   snapshots a page into localStorage when you navigate away from it unless
-   the page says not to, and a token must not be left there. With it off,
-   Back fetches the page again, and a fetched page never shows a token. #}
+{# Right after a mint this page holds a token, and three things keep it from
+   being shown a second time:
+   - hx-history="false": htmx snapshots a page into localStorage when a
+     boosted navigation leaves it, unless the page says not to. With it off,
+     Back after a boosted navigation fetches the page again, and a fetched
+     page never shows a token.
+   - Cache-Control: no-store, on the mint's answer and on this page's GET,
+     so neither is kept by the HTTP cache, and most browsers keep the page
+     out of their back/forward cache too.
+   - static/blueprint-tokens.js removes the token on pagehide, for a browser
+     that keeps a no-store page in its back/forward cache anyway: what it
+     freezes holds no token. #}
 {% block bp_attrs %}hx-history="false"{% endblock %}
 
 {% block bp_main %}

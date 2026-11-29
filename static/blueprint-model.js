@@ -651,7 +651,7 @@
   // save is about to move the rev itself, and its answer already says whether
   // someone else got there first.
   function mayPoll(s) {
-    return !!s.visible && !s.gone && !s.paused && !s.inFlight && !s.polling;
+    return !!s.visible && !!s.attached && !s.gone && !s.paused && !s.inFlight && !s.polling;
   }
 
   // What an answer means, given the rev the tab had when it asked:
@@ -661,7 +661,7 @@
   // A save that left or landed while the question was in the air makes the
   // answer worthless: the "newer" rev may be this tab's own.
   function pollVerdict(s, askedAt, answer) {
-    if (s.gone || s.paused || s.inFlight || s.rev !== askedAt) return '';
+    if (!s.attached || s.gone || s.paused || s.inFlight || s.rev !== askedAt) return '';
     if (typeof answer !== 'number' || !(answer > s.rev)) return '';
     return s.dirty ? 'lost' : 'clean';
   }
