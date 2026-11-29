@@ -1,8 +1,8 @@
 # Blueprints part 2 — review fixes, and JSON input hardening
 
 **Status:** built 2026-11-29; every check passed. The hotfix is merged and
-deployed (#39, its follow-up #40) and merged back here; part 2 waits for the
-owner's test.
+deployed (#39, its follow-up #40) and merged back here; part 2 merged
+2026-11-29 with the owner's go (`dev → master`).
 
 ## Goal
 

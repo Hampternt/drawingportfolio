@@ -1,7 +1,7 @@
 # Blueprints part 2 — S4–S6: AI read, AI write and revisions
 
-**Status:** built 2026-11-29, with the review's fixes (see Built); waiting for the owner's test. Tracking issues: #31 (part 2), with #32 (S4), #33 (S5) and #34 (S6); epic #29.
-Branch: `kepler/29-feat/blueprint-planner-2` (the Kepler task worktree's branch, standing in for `feat/blueprints-ai-api`; it carries every commit of `kepler/29-feat/blueprint-planner` up to `c6cb152`, then the review's fixes). `dev` has not been recreated yet (see Guidelines).
+**Status:** merged 2026-11-29 (owner's go, released `dev → master`), with the review's fixes (see Built). Tracking issues: #31 (part 2), with #32 (S4), #33 (S5) and #34 (S6); epic #29.
+Branch: `kepler/29-feat/blueprint-planner-2` (the Kepler task worktree's branch, standing in for `feat/blueprints-ai-api`; it carries every commit of `kepler/29-feat/blueprint-planner` up to `c6cb152`, then the review's fixes). `dev` was recreated from `origin/master` for the release.
 
 ## Goal
 
