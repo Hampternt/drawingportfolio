@@ -1,6 +1,8 @@
 # Blueprints part 2 — review fixes, and JSON input hardening
 
-**Status:** drafted 2026-11-29, waiting for the owner's go.
+**Status:** approved 2026-11-29; built, independent checks running. The hotfix
+is on `fix/json-input-hardening` (not merged or pushed: that waits for the
+owner); part 2 on `kepler/29-feat/blueprint-planner-2`.
 Follows `docs/manifests/2026-11-28-blueprints-ai-api.md` (S4–S6), whose
 required review found 27 problems. Two parts, on two branches (see Decisions).
 
