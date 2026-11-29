@@ -1,7 +1,8 @@
 # Blueprints part 2 — review fixes, and JSON input hardening
 
-**Status:** built 2026-11-29; every check passed. Waiting for the owner: the
-hotfix's merge into `master` (it deploys), and the test of part 2.
+**Status:** built 2026-11-29; every check passed. The hotfix is merged and
+deployed (#39, its follow-up #40) and merged back here; part 2 waits for the
+owner's test.
 
 ## Goal
 
@@ -292,9 +293,11 @@ VERIFY OK — fmt, clippy, tests, JS syntax, board suites all clean.
 
 That is 1392 tests.
 
-**For the owner:** merging into `master` deploys it. Merge these exact
-commits (a merge, no squash or rebase): `kepler/29-feat/blueprint-planner-2`
-already contains them.
+**Shipped 2026-11-29**, at the owner's go: PR #39 merged as a merge commit
+(`f7c3ac1`) and deployed (the Deploy run succeeded at 07:29 UTC; the live
+`/docs` then showed the hotfix's date). The follow-up went out once the
+deploy was live, as PR #40 (`21c8684`, 1398 tests), and `master` was merged
+back into this branch.
 
 ### Part 2: `kepler/29-feat/blueprint-planner-2`
 
@@ -376,7 +379,9 @@ VERIFY OK — fmt, clippy, tests, JS syntax, board suites all clean.
 ```
 
 That is 1510 tests (1468 before the fixes). Clippy: 20 `warning:` lines,
-the same 18 distinct warnings. `CLAUDE.md` and `WORKSPACE_TESTS` say 1510.
+the same 18 distinct warnings. With `master` merged back in (the follow-up's
+six tests) the branch has 1516, which `CLAUDE.md` and `WORKSPACE_TESTS` say;
+the gate run on that merge is below.
 
 **Done differently from the plan:**
 

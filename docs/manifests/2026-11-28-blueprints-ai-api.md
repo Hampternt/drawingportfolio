@@ -321,8 +321,9 @@ checkers (see the fixes plan).
 **Full gate**, `./scripts/verify.sh` on `38340de`, after every fix (the
 whole output is quoted in the fixes plan's Built): `VERIFY OK`, 1510 tests,
 the board's 458 checks and the model's 486, and clippy's 20 `warning:`
-lines, the same 18 distinct warnings as before. `CLAUDE.md` and `/docs`'
-`WORKSPACE_TESTS` say 1510.
+lines, the same 18 distinct warnings as before. With `master`'s hotfix
+follow-up merged back in, the branch has 1516 tests, which `CLAUDE.md` and
+`/docs`' `WORKSPACE_TESTS` say.
 
 **Done differently from the plan** (for the owner to confirm):
 

@@ -2040,4 +2040,35 @@ mod tests {
             .unwrap();
         assert_eq!(plan.rev, 1, "nothing was written");
     }
+
+    // ── Deeply nested input ─────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn test_a_deeply_nested_save_is_refused_and_a_stored_one_is_not_read() {
+        use crate::safe_json::testkit::{deep, nested_reserved};
+        let w = world().await;
+        let uri = format!("/api/blueprints/{}/{}", w.pid, w.plid);
+        for x in [deep(5000), nested_reserved(150)] {
+            let doc = format!(
+                r#"{{"v":1,"root":"main","graphs":{{"main":{{"nodes":{{}},"wires":[]}}}},"x":{x}}}"#
+            );
+            let (status, _, _) = send(&w.app, put(&uri, Some(OWNER), Some("1"), &doc)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+        }
+        let stored = format!(
+            r#"{{"v":1,"root":"main","graphs":{{"main":{{"nodes":{{"s":{{"kind":"blueprint","graph":{}}}}},"wires":[]}}}}}}"#,
+            nested_reserved(150)
+        );
+        sqlx::query("UPDATE blueprint_plans SET payload = ? WHERE id = ?")
+            .bind(&stored)
+            .bind(w.plid)
+            .execute(&w.pool)
+            .await
+            .unwrap();
+        let page = format!("/blueprints/{}/{}", w.pid, w.plid);
+        let (status, _, _) = send(&w.app, get(&page, Some(OWNER))).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _, _) = send(&w.app, get(&format!("{page}/outline"), Some(OWNER))).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
 }
