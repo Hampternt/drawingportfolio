@@ -1915,4 +1915,78 @@ mod tests {
         }
         assert_eq!(if_match(&HeaderMap::new()), None);
     }
+
+    // ── JSON input ──────────────────────────────────────────────────────────
+
+    /// Plans that use the reserved key, each somewhere the validator or the
+    /// typed read would otherwise take at face value.
+    fn plans_using_the_reserved_key() -> Vec<String> {
+        use crate::safe_json::testkit::wrapped;
+        vec![
+            format!(
+                r#"{{"v":{},"root":"main","graphs":{{"main":{{"nodes":{{}},"wires":[]}}}}}}"#,
+                wrapped("1")
+            ),
+            format!(
+                r#"{{"v":1,"root":"main","graphs":{{"main":{{"nodes":{{"a":{{"kind":"machine","in":{}}}}},"wires":[]}}}}}}"#,
+                wrapped("{}")
+            ),
+            format!(
+                r#"{{"v":1,"root":"main","graphs":{{"main":{{"nodes":{{"s":{{"kind":"blueprint","graph":{}}}}},"wires":[]}}}}}}"#,
+                wrapped(r#""main""#)
+            ),
+            format!(
+                r#"{{"v":1,"root":"main","graphs":{{"main":{{"nodes":{{}},"wires":[]}}}},"x":{}}}"#,
+                wrapped("1")
+            ),
+        ]
+    }
+
+    #[tokio::test]
+    async fn test_a_save_using_the_reserved_key_is_refused_and_changes_nothing() {
+        let w = world().await;
+        let uri = format!("/api/blueprints/{}/{}", w.pid, w.plid);
+        for doc in plans_using_the_reserved_key() {
+            let (status, _, body) = send(&w.app, put(&uri, Some(OWNER), Some("1"), &doc)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{doc}: {body}");
+            assert!(body.contains("not valid JSON"), "{body}");
+        }
+        let plan = db::get_blueprint_plan(&w.pool, w.pid, w.plid, w.owner)
+            .await
+            .unwrap();
+        assert_eq!(plan.rev, 1);
+        assert_eq!(plan.payload, DEMO_PLAN);
+
+        // The control: an ordinary save at the same rev lands.
+        let (status, _, _) = send(
+            &w.app,
+            put(&uri, Some(OWNER), Some("1"), blueprint_doc::EMPTY_PLAN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    /// A plan stored before the module existed, holding the key, is read as
+    /// any other unreadable plan: the page opens on an empty plan and the
+    /// outline is a 404.
+    #[tokio::test]
+    async fn test_a_stored_plan_using_the_reserved_key_is_not_read() {
+        let w = world().await;
+        let stored = plans_using_the_reserved_key().remove(1);
+        sqlx::query("UPDATE blueprint_plans SET payload = ? WHERE id = ?")
+            .bind(&stored)
+            .bind(w.plid)
+            .execute(&w.pool)
+            .await
+            .unwrap();
+        let page = format!("/blueprints/{}/{}", w.pid, w.plid);
+        let (status, _, html) = send(&w.app, get(&page, Some(OWNER))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            html.contains("No machines yet."),
+            "the stored plan was read"
+        );
+        let (status, _, _) = send(&w.app, get(&format!("{page}/outline"), Some(OWNER))).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
 }

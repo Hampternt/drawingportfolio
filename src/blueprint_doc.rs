@@ -249,7 +249,7 @@ pub struct Node {
     #[serde(default)]
     pub note: Option<String>,
     /// Read only for a blueprint. A machine may carry anything here.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::safe_json::option")]
     pub graph: Option<Value>,
     #[serde(rename = "in", default)]
     pub ins: IndexMap<String, String>,
@@ -259,8 +259,8 @@ pub struct Node {
 
 /// Parses and validates a plan's text. `Err` carries every problem found.
 pub fn parse(text: &str) -> Result<Doc, Vec<String>> {
-    let value: Value =
-        serde_json::from_str(text).map_err(|e| vec![format!("not valid JSON: {e}")])?;
+    let value =
+        crate::safe_json::from_str(text).map_err(|e| vec![format!("not valid JSON: {e}")])?;
     let errs = validate(&value);
     if !errs.is_empty() {
         return Err(errs);
@@ -1415,5 +1415,34 @@ mod tests {
         assert!(mismatch["from"].is_string() && mismatch["to"].is_string());
         assert!(mismatch.get("why").is_none());
         assert_ne!(mismatch["from"], mismatch["to"]);
+    }
+
+    /// The validator and the typed read take one document: a plan that uses
+    /// the reserved key anywhere is refused, whatever the key's place.
+    #[test]
+    fn test_a_plan_using_the_reserved_key_is_refused() {
+        use crate::safe_json::testkit::wrapped;
+        for doc in [
+            format!(
+                r#"{{"v":{},"root":"main","graphs":{{"main":{{"nodes":{{}},"wires":[]}}}}}}"#,
+                wrapped("1")
+            ),
+            format!(
+                r#"{{"v":1,"root":"main","graphs":{{"main":{{"nodes":{{"a":{{"kind":"machine","out":{}}}}},"wires":[]}}}}}}"#,
+                wrapped("{}")
+            ),
+            format!(
+                r#"{{"v":1,"root":"main","graphs":{{"main":{{"nodes":{{"s":{{"kind":"blueprint","graph":{}}}}},"wires":[]}}}}}}"#,
+                wrapped(r#""main""#)
+            ),
+            format!(
+                r#"{{"v":1,"root":"main","graphs":{{"main":{}}}}}"#,
+                wrapped(r#"{"nodes":{},"wires":[]}"#)
+            ),
+        ] {
+            let errs = parse(&doc).expect_err(&doc);
+            assert!(errs[0].starts_with("not valid JSON"), "{errs:?}");
+        }
+        assert!(parse(EMPTY_PLAN).is_ok());
     }
 }

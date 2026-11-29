@@ -334,8 +334,7 @@ fn loose_string<'de, D>(d: D) -> Result<String, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    use serde::Deserialize as _;
-    Ok(match serde_json::Value::deserialize(d)? {
+    Ok(match crate::safe_json::value(d)? {
         serde_json::Value::String(s) => s,
         serde_json::Value::Number(n) => n.to_string(),
         serde_json::Value::Null => String::new(),
@@ -1060,7 +1059,7 @@ fn parse_plan(raw: &str) -> Result<ParsedPlan, String> {
     }
 
     let relaxed = relax_json(trimmed);
-    let value: serde_json::Value = serde_json::from_str(&relaxed).map_err(|e| {
+    let value = crate::safe_json::from_str(&relaxed).map_err(|e| {
         format!("That is not valid JSON — {e}. Paste the whole object, braces included.")
     })?;
 
@@ -1686,6 +1685,7 @@ struct ActionBody {
     seq: i64,
     #[serde(default)]
     kind: String,
+    #[serde(deserialize_with = "crate::safe_json::value")]
     state: serde_json::Value,
     #[serde(default)]
     crates: i64,
@@ -1788,7 +1788,7 @@ async fn reset_board(
 /// to this build's numbers forever.
 #[derive(Deserialize)]
 struct RulesBody {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::safe_json::option")]
     settings: Option<serde_json::Value>,
 }
 
@@ -3144,5 +3144,150 @@ mod tests {
             }
         }
         out
+    }
+
+    // ── JSON input ──────────────────────────────────────────────────────────
+
+    async fn post_sample(app: &Router, cookie: &str) {
+        let body = format!("payload={}", urlencode(SAMPLE));
+        let resp = app
+            .clone()
+            .oneshot(req("POST", "/sorting", Some(cookie), &body, false))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), HttpStatus::SEE_OTHER);
+    }
+
+    #[tokio::test]
+    async fn test_a_paste_using_the_reserved_key_is_a_rejected_paste() {
+        use crate::safe_json::testkit::wrapped;
+        let (app, pool) = app_with_pool().await;
+        let (cookie, driver) = member_cookie(&pool, "driver").await;
+
+        for doc in [
+            // As an order number, which is read as a string or a number.
+            SAMPLE.replace(r#""1000703538""#, &wrapped(r#""1000703538""#)),
+            // Anywhere else in the document.
+            SAMPLE.replacen('{', &format!(r#"{{"x":{},"#, wrapped("1")), 1),
+        ] {
+            assert_ne!(doc, SAMPLE);
+            assert!(parse_plan(&doc).is_err(), "{doc}");
+            let body = format!("payload={}", urlencode(&doc));
+            let resp = app
+                .clone()
+                .oneshot(req("POST", "/sorting", Some(&cookie), &body, false))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), HttpStatus::OK, "{doc}");
+            let html = axum::body::to_bytes(resp.into_body(), 8 << 20)
+                .await
+                .unwrap();
+            assert!(String::from_utf8_lossy(&html).contains("not valid JSON"));
+        }
+        assert!(crate::db::list_sorting_sessions(&pool, driver)
+            .await
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_a_board_state_or_rule_set_using_the_reserved_key_is_refused() {
+        use crate::safe_json::testkit::wrapped;
+        let (app, pool) = app_with_pool().await;
+        let (cookie, driver) = member_cookie(&pool, "driver").await;
+        post_sample(&app, &cookie).await;
+
+        let action = format!(r#"{{"seq":1,"kind":"push","state":{}}}"#, wrapped("{}"));
+        let resp = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/api/sorting/sessions/1/actions",
+                Some(&cookie),
+                &action,
+                true,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), HttpStatus::UNPROCESSABLE_ENTITY);
+        assert!(crate::db::get_sorting_actions(&pool, 1, driver)
+            .await
+            .is_empty());
+
+        let rules = format!(r#"{{"settings":{{"van":{}}}}}"#, wrapped("{}"));
+        let resp = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/api/sorting/rules",
+                Some(&cookie),
+                &rules,
+                true,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), HttpStatus::UNPROCESSABLE_ENTITY);
+        assert!(crate::db::get_sorting_rules(&pool, driver).await.is_none());
+
+        // The controls: the same requests without the key are stored.
+        let action = r#"{"seq":1,"kind":"push","state":{"a":[1]}}"#;
+        let resp = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/api/sorting/sessions/1/actions",
+                Some(&cookie),
+                action,
+                true,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), HttpStatus::OK);
+        let log = crate::db::get_sorting_actions(&pool, 1, driver).await;
+        assert_eq!(log[0].payload, r#"{"a":[1]}"#);
+        let resp = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/api/sorting/rules",
+                Some(&cookie),
+                r#"{"settings":{"van":{"rows":4}}}"#,
+                true,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), HttpStatus::NO_CONTENT);
+        assert_eq!(
+            crate::db::get_sorting_rules(&pool, driver).await.as_deref(),
+            Some(r#"{"van":{"rows":4}}"#)
+        );
+    }
+
+    /// A plan stored before the module existed, holding the key, opens as an
+    /// empty board, the same way any other unreadable payload does.
+    #[tokio::test]
+    async fn test_a_stored_plan_using_the_reserved_key_opens_as_an_empty_board() {
+        use crate::safe_json::testkit::wrapped;
+        let (app, pool) = app_with_pool().await;
+        let (cookie, _driver) = member_cookie(&pool, "driver").await;
+        post_sample(&app, &cookie).await;
+        let stored = SAMPLE.replace(r#""1000703538""#, &wrapped(r#""4000000001""#));
+        sqlx::query("UPDATE sorting_sessions SET payload = ? WHERE id = 1")
+            .bind(&stored)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let resp = app
+            .clone()
+            .oneshot(req("GET", "/sorting/1", Some(&cookie), "", false))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), HttpStatus::OK);
+        let html = axum::body::to_bytes(resp.into_body(), 8 << 20)
+            .await
+            .unwrap();
+        let html = String::from_utf8_lossy(&html);
+        assert!(!html.contains("4000000001"), "the stored plan was read");
+        assert!(!html.contains("Marlink"), "the stored plan was read");
     }
 }

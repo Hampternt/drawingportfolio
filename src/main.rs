@@ -18,6 +18,7 @@ mod middleware; // Extractors: AuthSession, RequireAdmin, OptionalAdmin, Bluepri
 mod models; // Plain data structs that mirror database rows
 mod pin; // Name + PIN credentials: Argon2 hashing, validation, lockout limits
 mod routes; // One sub-module per feature area (hub, feed, admin, auth, nutrition, tasks, sorting)
+mod safe_json; // Request JSON into serde_json::Value, through one reader
 mod storage; // S3-compatible object storage wrapper (Hetzner)
 
 use axum::extract::DefaultBodyLimit;
