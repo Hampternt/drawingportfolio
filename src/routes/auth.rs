@@ -37,7 +37,14 @@ struct StartResponse {
 #[derive(Deserialize)]
 struct FinishBody {
     challenge_id: String,
+    #[serde(deserialize_with = "crate::safe_json::value")]
     credential: serde_json::Value,
+}
+
+/// webauthn-rs parses a credential's client data as JSON itself, into a type
+/// this repo cannot reach, so the text is checked before the ceremony sees it.
+fn refused_client_data() -> axum::response::Response {
+    Json(serde_json::json!({ "ok": false, "error": "client data is not valid" })).into_response()
 }
 
 /// The storage key for a credential id, derived identically at registration and
@@ -128,6 +135,10 @@ async fn register_finish(
             return Json(serde_json::json!({ "ok": false, "error": e.to_string() })).into_response()
         }
     };
+
+    if !crate::safe_json::is_plain(reg_response.response.client_data_json.as_ref()) {
+        return refused_client_data();
+    }
 
     match state
         .webauthn
@@ -232,6 +243,10 @@ async fn login_finish(
             return Json(serde_json::json!({ "ok": false, "error": e.to_string() })).into_response()
         }
     };
+
+    if !crate::safe_json::is_plain(auth_response.response.client_data_json.as_ref()) {
+        return refused_client_data();
+    }
 
     match state
         .webauthn
@@ -472,6 +487,179 @@ mod tests {
                 assert_eq!(h["location"], "/admin/login");
                 assert!(!h.contains_key("hx-redirect"));
             }
+        }
+    }
+
+    // ── JSON input ──────────────────────────────────────────────────────────
+
+    use crate::safe_json::testkit::{wrapped, RESERVED};
+
+    async fn post_json(app: &Router, uri: &str, body: String, local: bool) -> (StatusCode, String) {
+        let mut req = Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        if local {
+            req.extensions_mut().insert(axum::extract::ConnectInfo(
+                "127.0.0.1:50000".parse::<std::net::SocketAddr>().unwrap(),
+            ));
+        }
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        (status, String::from_utf8_lossy(&body).into_owned())
+    }
+
+    fn b64(bytes: &[u8]) -> String {
+        serde_json::to_value(Base64UrlSafeData::from(bytes.to_vec()))
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    /// The same document four ways: the key at the top, inside another value, as the
+    /// earlier value of a repeated key, and spelled with a string escape.
+    fn uses_of_the_reserved_key() -> Vec<String> {
+        let escaped = RESERVED.replacen('$', "\\u0024", 1);
+        vec![
+            wrapped("{}"),
+            format!(r#"{{"id":"AAAA","response":{}}}"#, wrapped("{}")),
+            format!(r#"{{"id":{},"id":"AAAA"}}"#, wrapped(r#""AAAA""#)),
+            format!(r#"{{"id":"AAAA","response":{{"{escaped}":"{{}}"}}}}"#),
+        ]
+    }
+
+    #[tokio::test]
+    async fn test_both_finish_routes_refuse_a_credential_using_the_reserved_key() {
+        let (app, _pool) = app_with_pool().await;
+        for (uri, local) in [
+            ("/api/auth/login/finish", false),
+            ("/api/auth/register/finish", true),
+        ] {
+            // The control: an ordinary credential reaches the handler, which
+            // answers an unknown challenge as it always has.
+            let body = r#"{"challenge_id":"x","credential":{}}"#.to_string();
+            let (status, text) = post_json(&app, uri, body, local).await;
+            assert_eq!(status, StatusCode::OK, "{uri}");
+            assert!(text.contains(r#""ok":false"#), "{uri}: {text}");
+
+            for credential in uses_of_the_reserved_key() {
+                let body = format!(r#"{{"challenge_id":"x","credential":{credential}}}"#);
+                let (status, _) = post_json(&app, uri, body, local).await;
+                assert_eq!(
+                    status,
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "{uri}: {credential}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_register_finish_refuses_client_data_using_the_reserved_key() {
+        let (app, _pool) = app_with_pool().await;
+        let client_data = |extra: &str| {
+            format!(
+                r#"{{"type":"webauthn.create","challenge":"AAAA","origin":"http://localhost:3000"{extra}}}"#
+            )
+        };
+        let finish = |challenge: String, client_data: String| {
+            serde_json::json!({
+                "challenge_id": challenge,
+                "credential": {
+                    "id": "AAAA", "rawId": "AAAA", "type": "public-key", "extensions": {},
+                    "response": { "attestationObject": "AAAA", "clientDataJSON": b64(client_data.as_bytes()) }
+                }
+            })
+            .to_string()
+        };
+        let start = || async {
+            let (status, text) =
+                post_json(&app, "/api/auth/register/start", "{}".into(), true).await;
+            assert_eq!(status, StatusCode::OK);
+            let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+            v["challenge_id"].as_str().unwrap().to_string()
+        };
+
+        let with_key = client_data(&format!(r#","x":{}"#, wrapped("1")));
+        let (status, text) = post_json(
+            &app,
+            "/api/auth/register/finish",
+            finish(start().await, with_key),
+            true,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(text.contains("client data is not valid"), "{text}");
+
+        // The control: plain client data gets past the check and is refused by
+        // the ceremony itself, for a reason of its own.
+        let (status, text) = post_json(
+            &app,
+            "/api/auth/register/finish",
+            finish(start().await, client_data("")),
+            true,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(text.contains(r#""ok":false"#), "{text}");
+        assert!(!text.contains("client data is not valid"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn test_login_finish_refuses_client_data_using_the_reserved_key() {
+        let (app, pool) = app_with_pool().await;
+        let state: PasskeyAuthentication = serde_json::from_value(serde_json::json!({
+            "ast": {
+                "credentials": [], "policy": "required", "challenge": "AAAA",
+                "appid": null, "allow_backup_eligible_upgrade": false
+            }
+        }))
+        .expect("a login state with no credentials");
+        let finish = |challenge: &str, client_data: String| {
+            serde_json::json!({
+                "challenge_id": challenge,
+                "credential": {
+                    "id": "AAAA", "rawId": "AAAA", "type": "public-key", "extensions": {},
+                    "response": {
+                        "authenticatorData": "AAAA", "signature": "AAAA", "userHandle": null,
+                        "clientDataJSON": b64(client_data.as_bytes())
+                    }
+                }
+            })
+            .to_string()
+        };
+        let plain =
+            r#"{"type":"webauthn.get","challenge":"AAAA","origin":"http://localhost:3000"}"#;
+        let with_key = format!(
+            r#"{{"type":"webauthn.get","challenge":"AAAA","origin":"http://localhost:3000","x":{}}}"#,
+            wrapped("1")
+        );
+        for (id, client_data, refused_by_the_check) in [
+            ("c-with-key", with_key, true),
+            ("c-plain", plain.to_string(), false),
+        ] {
+            let state_json = serde_json::to_string(&state).unwrap();
+            crate::db::save_challenge(&pool, id, &state_json, "2099-01-01T00:00:00").await;
+            let (status, text) = post_json(
+                &app,
+                "/api/auth/login/finish",
+                finish(id, client_data),
+                false,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(text.contains(r#""ok":false"#), "{text}");
+            assert_eq!(
+                text.contains("client data is not valid"),
+                refused_by_the_check,
+                "{text}"
+            );
         }
     }
 }
