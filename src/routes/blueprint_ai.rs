@@ -40,7 +40,7 @@ use axum::{
     extract::{DefaultBodyLimit, Path, State},
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{any, get},
     Json, Router,
 };
 use serde::Serialize;
@@ -484,25 +484,43 @@ async fn put_plan_json(
     }
 }
 
+/// Any other shape or method under the prefix: the token gate's `401`, or
+/// with a live token the one `404`. Without these, a path the routes above
+/// do not match would fall through to the browser's cookie-gated routes
+/// (`/api/blueprints/{project}/{plan}` matches "ai") and answer with a
+/// redirect to the login page, or to a bare `405`.
+async fn no_such_route(_token: BlueprintToken) -> Response {
+    not_found()
+}
+
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
-        .route("/api/blueprints/ai/", get(index))
+        .route("/api/blueprints/ai/", get(index).fallback(no_such_route))
         .route(
             "/api/blueprints/ai/{project}/outline.md",
-            get(project_outline),
+            get(project_outline).fallback(no_such_route),
         )
         .route(
             "/api/blueprints/ai/{project}/{plan}/outline.md",
-            get(plan_outline),
+            get(plan_outline).fallback(no_such_route),
         )
-        // `{file}` is "<plan>.json"; see plan_json.
+        // The last segment is "<plan>.json"; see plan_json. It is named
+        // `{plan}` because the catch-all below shares the segment, and two
+        // routes may not name one segment differently.
         .route(
-            "/api/blueprints/ai/{project}/{file}",
+            "/api/blueprints/ai/{project}/{plan}",
             // A little over the cap, so an oversized plan reaches the handler
             // and gets its JSON 413 rather than the extractor's plain one.
             get(plan_json)
                 .put(put_plan_json)
+                .fallback(no_such_route)
                 .layer(DefaultBodyLimit::max(blueprint_doc::MAX_PAYLOAD + 1024)),
+        )
+        .route("/api/blueprints/ai", any(no_such_route))
+        .route("/api/blueprints/ai/{project}", any(no_such_route))
+        .route(
+            "/api/blueprints/ai/{project}/{plan}/{*rest}",
+            any(no_such_route),
         )
 }
 
@@ -1582,8 +1600,13 @@ mod tests {
         let src = include_str!("blueprint_ai.rs");
         let code = &src[..src.find("#[cfg(test)]").unwrap()];
         let handlers = code.matches("async fn ").count();
-        assert_eq!(handlers, 5);
-        assert_eq!(code.matches("token: BlueprintToken,").count(), handlers);
+        assert_eq!(handlers, 6);
+        // Five routes, and the catch-all that answers every other shape.
+        assert_eq!(
+            code.matches("token: BlueprintToken,").count()
+                + code.matches("_token: BlueprintToken)").count(),
+            handlers
+        );
         for banned in [
             "OptionalOwner(",
             "RequireOwner(",
@@ -1734,5 +1757,79 @@ mod tests {
             assert_eq!(a.header("retry-after"), "5", "{uri}");
             assert!(a.body.contains("try again"), "{uri}");
         }
+    }
+
+    /// Nothing under the prefix reaches a cookie route or a bare `405`: every
+    /// shape and method the routes do not serve is the gate's `401` without a
+    /// live token, and the one `404` with one.
+    #[tokio::test]
+    async fn test_every_other_shape_and_method_under_the_prefix_is_the_gates() {
+        let w = world().await;
+        let token = mint_as_owner(&w, "writer", "write", "").await;
+        let shapes = [
+            ("GET", "/api/blueprints/ai"),
+            ("PUT", "/api/blueprints/ai/request-flow.json"),
+            ("GET", "/api/blueprints/ai/drawingportfolio"),
+            ("POST", "/api/blueprints/ai/drawingportfolio"),
+            ("POST", "/api/blueprints/ai/x/revert/1"),
+            ("POST", "/api/blueprints/ai/drawingportfolio/scratch.json"),
+            ("DELETE", "/api/blueprints/ai/drawingportfolio/scratch.json"),
+            ("PUT", "/api/blueprints/ai/drawingportfolio/outline.md"),
+            ("POST", "/api/blueprints/ai/"),
+            ("GET", "/api/blueprints/ai/a/b/c/d"),
+        ];
+        for (method, uri) in shapes {
+            for (auth, want) in [
+                (None, StatusCode::UNAUTHORIZED),
+                (Some(format!("Bearer {token}")), StatusCode::NOT_FOUND),
+            ] {
+                let mut b = axum::http::Request::builder().method(method).uri(uri);
+                if let Some(a) = &auth {
+                    b = b.header("authorization", a);
+                }
+                b = b.header("cookie", OWNER);
+                let a = send(&w.app, b.body(axum::body::Body::empty()).unwrap()).await;
+                assert_eq!(a.status, want, "{method} {uri} with {auth:?}");
+                assert!(a.header("location").is_empty(), "{method} {uri}");
+                assert!(
+                    a.body.starts_with("{\"errors\""),
+                    "{method} {uri}: {}",
+                    a.body
+                );
+            }
+        }
+    }
+
+    /// A path with a `.` or `..` segment, or any `%` escape, is refused
+    /// before the token is looked up: with the database closed it is still
+    /// the plain `404`, never the `503` a lookup would give.
+    #[tokio::test]
+    async fn test_a_dot_segment_or_an_escape_is_refused_before_the_token_lookup() {
+        let w = world().await;
+        let token = mint_as_owner(&w, "reader", "read", "").await;
+        let bearer = format!("Bearer {token}");
+        let odd = [
+            "/api/blueprints/ai/../outline.md",
+            "/api/blueprints/ai/%2e%2e/outline.md",
+            "/api/blueprints/ai/%2E%2E/x.json",
+            "/api/blueprints/ai/./outline.md",
+            "/api/blueprints/ai/drawingportfolio/../outline.md",
+            "/api/blueprints/ai/drawingportfolio/scratch%2ejson",
+        ];
+        // With a live token and a working database, still the 404.
+        for uri in odd {
+            let a = get_with(&w.app, uri, &[("authorization", &bearer)]).await;
+            assert_eq!(a.status, StatusCode::NOT_FOUND, "{uri}");
+        }
+        w.pool.close().await;
+        for uri in odd {
+            for headers in [vec![], vec![("authorization", bearer.as_str())]] {
+                let a = get_with(&w.app, uri, &headers).await;
+                assert_eq!(a.status, StatusCode::NOT_FOUND, "{uri}");
+            }
+        }
+        // The control: an ordinary path does reach the lookup.
+        let a = get_with(&w.app, ROUTES[0], &[("authorization", &bearer)]).await;
+        assert_eq!(a.status, StatusCode::SERVICE_UNAVAILABLE);
     }
 }

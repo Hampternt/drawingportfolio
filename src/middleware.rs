@@ -284,6 +284,25 @@ fn token_refused() -> axum::response::Response {
         .into_response()
 }
 
+/// Whether an AI path is one the routes could serve: no `.` or `..` segment
+/// and no `%` escape. Project and plan names are slugs, so no real AI URL
+/// has either. nginx picks its location from the *normalised* path, so
+/// `…/ai/../outline.md` would match no rate-limited location there, while
+/// axum routes the raw path to an AI route; refusing it here, before the
+/// token is looked up, keeps such a request away from the database.
+fn plain_ai_path(path: &str) -> bool {
+    !path.contains('%') && !path.split('/').any(|s| s == "." || s == "..")
+}
+
+/// The AI routes' `404`, for a path no route could serve.
+fn no_such_ai_path() -> axum::response::Response {
+    (
+        StatusCode::NOT_FOUND,
+        Json(serde_json::json!({ "errors": ["no such project or plan for this token"] })),
+    )
+        .into_response()
+}
+
 /// The answer when the database could not answer: `503` with `Retry-After`,
 /// "try again shortly". Never the `401` ("revoked") or `404` ("gone") that a
 /// lookup's `None` would read as: those tell an AI to stop and the editor
@@ -317,6 +336,10 @@ impl FromRequestParts<Arc<AppState>> for BlueprintToken {
         parts: &mut Parts,
         state: &Arc<AppState>,
     ) -> Result<Self, Self::Rejection> {
+        if !plain_ai_path(parts.uri.path()) {
+            tracing::warn!("refused an AI request for a path with a dot segment or an escape");
+            return Err(no_such_ai_path());
+        }
         let Some(token) = bearer_token(parts) else {
             tracing::warn!("refused an AI request with no bearer token");
             return Err(token_refused());
@@ -769,23 +792,209 @@ mod tests {
         );
     }
 
+    /// Every call of a logging or printing macro in `code`, whole: from its
+    /// name to its closing bracket, however rustfmt wraps it.
+    fn log_calls(code: &str) -> Vec<String> {
+        const MACROS: [&str; 12] = [
+            "tracing::",
+            "log::",
+            "println!",
+            "eprintln!",
+            "print!",
+            "eprint!",
+            "dbg!",
+            "error!",
+            "warn!",
+            "info!",
+            "debug!",
+            "trace!",
+        ];
+        let bytes = code.as_bytes();
+        let mut calls = Vec::new();
+        let mut i = 0;
+        while i < code.len() {
+            let Some(m) = MACROS.iter().find(|m| code[i..].starts_with(*m)) else {
+                i += code[i..].chars().next().map_or(1, char::len_utf8);
+                continue;
+            };
+            let prev = code[..i].chars().next_back();
+            let Some(open) = code[i..].find('(').map(|o| i + o) else {
+                break;
+            };
+            // `tracing::warn!(`, not `tracing::Level` or `my_error!(`.
+            let name = &code[i..open];
+            let is_call = name.ends_with('!')
+                && !prev.is_some_and(|c| c.is_alphanumeric() || c == '_')
+                && name
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || "_:!".contains(c));
+            if !is_call {
+                i += m.len();
+                continue;
+            }
+            let (mut level, mut j, mut in_str) = (0, open, false);
+            while j < bytes.len() {
+                let c = bytes[j];
+                if in_str {
+                    if c == b'\\' {
+                        j += 1;
+                    } else if c == b'"' {
+                        in_str = false;
+                    }
+                } else if c == b'"' {
+                    in_str = true;
+                } else if c == b'(' {
+                    level += 1;
+                } else if c == b')' {
+                    level -= 1;
+                    if level == 0 {
+                        break;
+                    }
+                }
+                j += 1;
+            }
+            calls.push(code[i..=j.min(code.len() - 1)].to_string());
+            i = j + 1;
+        }
+        calls
+    }
+
+    /// The text of a macro call's arguments outside its string literals, and
+    /// the `{…}` placeholders inside them.
+    fn code_and_placeholders(call: &str) -> (String, Vec<String>) {
+        let args = &call[call.find('(').unwrap() + 1..];
+        let (mut code, mut holes, mut in_str, mut hole) =
+            (String::new(), Vec::new(), false, None::<String>);
+        let mut chars = args.chars().peekable();
+        while let Some(c) = chars.next() {
+            match (in_str, c) {
+                (true, '\\') => {
+                    chars.next();
+                }
+                (true, '"') => in_str = false,
+                (true, '{') => hole = Some(String::new()),
+                (true, '}') => holes.extend(hole.take()),
+                (true, c) => {
+                    if let Some(h) = hole.as_mut() {
+                        h.push(c);
+                    }
+                }
+                (false, '"') => in_str = true,
+                (false, c) => code.push(c),
+            }
+        }
+        (code, holes)
+    }
+
+    /// In the token extractor: only a fixed sentence, no field, no argument.
+    fn extractor_log_problems(code: &str) -> Vec<String> {
+        log_calls(code)
+            .into_iter()
+            .filter(|call| {
+                let (code, holes) = code_and_placeholders(call);
+                let code: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+                !holes.is_empty() || code != ")" || !call.contains('"')
+            })
+            .collect()
+    }
+
+    /// Anywhere that holds a token: no call names it.
+    fn token_log_problems(code: &str) -> Vec<String> {
+        const SECRET: [&str; 6] = [
+            "token",
+            "minted",
+            "headers",
+            "parts",
+            "authorization",
+            "bearer",
+        ];
+        log_calls(code)
+            .into_iter()
+            .filter(|call| {
+                let (code, holes) = code_and_placeholders(call);
+                let words = code
+                    .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                    .chain(
+                        holes
+                            .iter()
+                            .flat_map(|h| h.split(|c: char| !(c.is_alphanumeric() || c == '_'))),
+                    )
+                    .map(str::to_ascii_lowercase)
+                    .collect::<Vec<_>>();
+                SECRET.iter().any(|s| words.iter().any(|w| w == s))
+            })
+            .collect()
+    }
+
     /// The module's promise that nothing logs a token rests on there being
-    /// no place that formats one. This file's refusals log fixed text only.
+    /// no place that formats one. The extractor logs fixed sentences only;
+    /// the mint, the AI routes and `blueprint_token.rs`, which hold the
+    /// token or the request's headers, never name either in a log call.
     #[test]
     fn test_the_token_extractor_logs_nothing_the_request_sent() {
         let src = include_str!("middleware.rs");
         let start = src.find("pub struct BlueprintToken").unwrap();
         let end = src.find("pub fn extract_session_cookie").unwrap();
         let extractor = &src[start..end];
-        for line in extractor.lines().filter(|l| l.contains("tracing::")) {
-            assert!(
-                !line.contains('{'),
-                "a log line in the token extractor interpolates something: {line}"
-            );
-        }
+        assert!(
+            log_calls(extractor).len() >= 4,
+            "{:?}",
+            log_calls(extractor)
+        );
+        assert_eq!(extractor_log_problems(extractor), Vec::<String>::new());
         assert!(!extractor.contains("extract_session_cookie"));
         assert!(!extractor.contains("COOKIE"));
         assert!(!extractor.contains("\"cookie\""));
+
+        for (name, src) in [
+            ("blueprint_token.rs", include_str!("blueprint_token.rs")),
+            (
+                "routes/blueprint_tokens.rs",
+                include_str!("routes/blueprint_tokens.rs"),
+            ),
+            (
+                "routes/blueprint_ai.rs",
+                include_str!("routes/blueprint_ai.rs"),
+            ),
+        ] {
+            let code = &src[..src.find("#[cfg(test)]").unwrap_or(src.len())];
+            assert_eq!(token_log_problems(code), Vec::<String>::new(), "{name}");
+        }
+    }
+
+    /// The sweeps above catch the usual ways of logging a token: a field, a
+    /// wrapped call, a placeholder, `println!` and `dbg!`.
+    #[test]
+    fn test_the_log_sweeps_catch_each_shape() {
+        for bad in [
+            "tracing::warn!(token = %token, \"refused\");",
+            "tracing::warn!(auth = ?parts.headers.get(header::AUTHORIZATION), \"refused\");",
+            "tracing::warn!(\n    \"refused {}\",\n    token\n);",
+            "tracing::warn!(\"refused {token}\");",
+            "println!(\"{}\", token);",
+            "dbg!(token);",
+            "eprintln!(\"refused: {}\", e);",
+        ] {
+            assert!(!extractor_log_problems(bad).is_empty(), "{bad}");
+        }
+        assert!(extractor_log_problems("tracing::warn!(\"refused an AI request\");").is_empty());
+
+        for bad in [
+            "tracing::info!(\"minted {}\", minted.token);",
+            "tracing::info!(\"minted {token}\");",
+            "tracing::debug!(?headers, \"request\");",
+            "dbg!(&parts);",
+            "println!(\"{:?}\", bearer);",
+        ] {
+            assert!(!token_log_problems(bad).is_empty(), "{bad}");
+        }
+        for fine in [
+            "tracing::error!(\"could not mint a Blueprints token: {e}\");",
+            "tracing::error!(\"{what}: {e}\");",
+            "tracing::warn!(\"refused an AI request with no bearer token\");",
+        ] {
+            assert!(token_log_problems(fine).is_empty(), "{fine}");
+        }
     }
 
     fn local_req(peer: &str, header: Option<(&str, &str)>) -> Request<Body> {
