@@ -4727,7 +4727,7 @@ body.site-dark .bp-rail__name { min-width: 0; overflow: hidden; text-overflow: e
 body.site-dark .bp-rail__count,
 body.site-dark .bp-rail__rev { flex: none; margin-left: auto; white-space: nowrap; font-family: var(--font-mono); font-size: var(--text-11); font-weight: 400; color: var(--text-faint); }
 body.site-dark .bp-rail__empty { padding: 0 0.375rem; font-size: var(--text-13); color: var(--text-muted); }
-body.site-dark .bp-rail__foot { margin-top: auto; padding: 0 0.375rem; font-size: var(--text-13); }
+body.site-dark .bp-rail__foot { margin-top: auto; padding: 0 0.375rem; font-size: var(--text-13); display: flex; flex-direction: column; gap: var(--space-2); }
 
 /* ── Owner panels: home and a project ── */
 body.site-dark .bp-panel {
@@ -4759,6 +4759,182 @@ body.site-dark .bp-more--project { margin: var(--space-5) 0 0; }
 body.site-dark .bp-more > summary { list-style: none; cursor: pointer; }
 body.site-dark .bp-more > summary::-webkit-details-marker { display: none; }
 body.site-dark .bp-more__body { display: flex; flex-wrap: wrap; gap: var(--space-3); align-items: center; padding-top: var(--space-3); }
+
+/* ── AI access tokens (/blueprints/tokens) ──
+   The owner's token panel, after the Tokens board in
+   docs/design/blueprint-planner/canvas/. It sits in the owner layout beside
+   the rail, so it reuses .bp-panel and only widens it for the list. Sizes are
+   rem throughout. Same scoping as the rest of the section: `body.site-dark
+   .bp-…` is enough to beat the design system's input and button resets. */
+body.site-dark .bp-tokens { max-width: 62.5rem; gap: var(--space-6); }
+body.site-dark .bp-tokens__head { display: flex; flex-direction: column; gap: var(--space-3); }
+body.site-dark .bp-tokens__dot { color: var(--violet-400); }
+body.site-dark .bp-tokens__h2 { margin: 0; font: var(--type-h3); color: var(--text-strong); }
+body.site-dark .bp-tokens__mono { font-family: var(--font-mono); }
+body.site-dark .bp-tokens__sr {
+  position: absolute;
+  width: 0.0625rem;
+  height: 0.0625rem;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* The mint form: one card, three fields that wrap to a column when narrow. */
+body.site-dark .bp-mint {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-5);
+  padding: var(--space-6);
+  background: var(--surface-card);
+  border: var(--border-width) solid var(--border-subtle);
+  border-radius: var(--radius-md);
+}
+body.site-dark .bp-mint__grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 13.75rem), 1fr));
+  gap: var(--space-5);
+}
+body.site-dark .bp-mint__field { display: flex; flex-direction: column; gap: var(--space-2); min-width: 0; }
+body.site-dark .bp-mint__scope { margin: 0; padding: 0; border: none; }
+body.site-dark .bp-mint__label {
+  padding: 0;
+  font-family: var(--font-mono);
+  font-size: var(--text-11);
+  font-weight: 500;
+  letter-spacing: var(--tracking-caps);
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+body.site-dark .bp-mint__scope .bp-mint__label { margin-bottom: var(--space-2); }
+body.site-dark .bp-mint__input {
+  width: 100%;
+  height: var(--control-height-md);
+  padding: 0 var(--space-4);
+  box-sizing: border-box;
+  background: var(--surface-inset);
+  border: var(--border-width) solid var(--border-default);
+  border-radius: var(--radius-sm);
+  color: var(--text-strong);
+  font-family: var(--font-mono);
+  font-size: var(--text-13);
+}
+body.site-dark .bp-mint__input:hover { border-color: var(--border-strong); }
+body.site-dark .bp-mint__input:focus-visible { outline: none; border-color: var(--border-focus); box-shadow: 0 0 0 0.1875rem var(--violet-a14); }
+body.site-dark .bp-mint__radio { display: flex; align-items: center; gap: var(--space-3); font-size: var(--text-14); color: var(--text-body); cursor: pointer; }
+body.site-dark .bp-mint__radio input { accent-color: var(--violet-400); }
+body.site-dark .bp-mint__foot { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3) var(--space-5); }
+
+/* The token, the one time it is shown: the violet edge marks it as the thing
+   to act on now. */
+body.site-dark .bp-minted {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  padding: var(--space-6);
+  background: var(--surface-card);
+  border: var(--border-width) solid var(--violet-a45);
+  border-radius: var(--radius-md);
+  box-shadow: 0 0 0 0.0625rem var(--violet-a45), 0 0 1.5rem -0.375rem var(--violet-a45);
+}
+body.site-dark .bp-minted__head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); }
+body.site-dark .bp-minted__title { margin: 0; font: var(--type-h3); color: var(--text-strong); overflow-wrap: anywhere; }
+body.site-dark .bp-minted__once {
+  display: inline-flex;
+  align-items: center;
+  height: 1.25rem;
+  padding: 0 0.375rem;
+  border: var(--border-width) solid var(--amber-600);
+  border-radius: 0.1875rem;
+  background: rgba(255,181,112,.12);
+  color: var(--amber-400);
+  font-family: var(--font-mono);
+  font-size: var(--text-11);
+  font-weight: 500;
+  letter-spacing: .06em;
+  text-transform: uppercase;
+}
+body.site-dark .bp-minted__row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); }
+body.site-dark .bp-minted__token {
+  flex: 1 1 22.5rem;
+  min-width: 0;
+  padding: 0.625rem 0.875rem;
+  background: var(--surface-inset);
+  border: var(--border-width) solid var(--border-default);
+  border-radius: var(--radius-sm);
+  font-family: var(--font-mono);
+  font-size: var(--text-14);
+  color: var(--text-strong);
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+body.site-dark .bp-minted__text { margin: 0; font-size: var(--text-14); color: var(--text-body); max-width: 44rem; }
+
+/* The CLAUDE.md snippet: text to copy, so it keeps its line breaks and
+   scrolls sideways rather than wrapping a URL in two. */
+body.site-dark .bp-snippet { display: flex; flex-direction: column; gap: var(--space-4); }
+body.site-dark .bp-snippet__head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-3); }
+body.site-dark .bp-snippet__text {
+  margin: 0;
+  max-height: 22.5rem;
+  overflow: auto;
+  padding: 0.875rem 1rem;
+  background: var(--surface-inset);
+  border: var(--border-width) solid var(--border-default);
+  border-radius: var(--radius-sm);
+  font-family: var(--font-mono);
+  font-size: var(--text-13);
+  line-height: 1.55;
+  color: var(--text-body);
+  white-space: pre;
+  tab-size: 2;
+}
+body.site-dark .bp-snippet__text:focus-visible { outline: none; border-color: var(--border-focus); box-shadow: 0 0 0 0.1875rem var(--violet-a14); }
+
+/* The list: a real table that scrolls sideways inside its frame when the
+   panel is narrower than its seven columns. */
+body.site-dark .bp-toklist { display: flex; flex-direction: column; gap: var(--space-4); }
+/* position: relative makes the frame the containing block of the Revoke
+   column's visually hidden heading. Without it that absolutely positioned
+   span sits outside the frame's clipping and widens the whole page on a phone. */
+body.site-dark .bp-toklist__scroll {
+  position: relative;
+  overflow-x: auto;
+  border: var(--border-width) solid var(--border-subtle);
+  border-radius: var(--radius-md);
+}
+body.site-dark .bp-toklist__table { width: 100%; min-width: 51.25rem; border-collapse: collapse; font-size: var(--text-14); }
+body.site-dark .bp-toklist__table th,
+body.site-dark .bp-toklist__table td {
+  padding: 0.75rem 0.875rem;
+  text-align: left;
+  vertical-align: middle;
+  font-family: var(--font-mono);
+  font-size: var(--text-13);
+  font-weight: 400;
+  color: var(--text-body);
+}
+body.site-dark .bp-toklist__table thead th {
+  padding: 0.625rem 0.875rem;
+  background: var(--ink-800);
+  font-size: var(--text-11);
+  letter-spacing: var(--tracking-caps);
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+body.site-dark .bp-toklist__table tbody th,
+body.site-dark .bp-toklist__table tbody td { border-top: var(--border-width) solid var(--border-default); }
+body.site-dark .bp-toklist__table .bp-toklist__label {
+  font-family: var(--font-sans);
+  font-size: var(--text-14);
+  font-weight: 600;
+  color: var(--text-strong);
+  overflow-wrap: anywhere;
+}
+body.site-dark .bp-toklist__table .bp-toklist__write { color: var(--amber-400); }
+body.site-dark .bp-toklist__table .bp-toklist__gone { color: var(--amber-400); }
+body.site-dark .bp-toklist__table .bp-toklist__when { color: var(--text-muted); white-space: nowrap; }
+body.site-dark .bp-toklist__table .is-revoked .bp-toklist__label { color: var(--text-muted); text-decoration: line-through; }
 
 /* ── The toolbar above the canvas ── */
 body.site-dark .bp-toolbar {
@@ -5028,7 +5204,7 @@ body.site-dark .bp-pop__keys {
   color: var(--text-faint);
 }
 
-/* The side panel's tabs: Inspect and Outline. */
+/* The side panel's tabs: Inspect, Outline and History. */
 body.site-dark .bp-tabs { display: flex; gap: 0.125rem; padding: 0 0.75rem; border-bottom: var(--border-width) solid var(--border-subtle); }
 body.site-dark .bp-tab {
   height: 2.75rem;
@@ -5043,7 +5219,40 @@ body.site-dark .bp-tab {
 }
 body.site-dark .bp-tab[aria-pressed="true"] { border-bottom-color: var(--violet-400); color: var(--text-strong); }
 body.site-dark .bp-side__outline[hidden],
+body.site-dark .bp-side__history[hidden],
 body.site-dark .bp-inspector[hidden] { display: none; }
+
+/* The History tab: one row per revision, newest first. */
+body.site-dark .bp-side__history { display: flex; flex-direction: column; min-height: 0; }
+body.site-dark .bp-history {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+  padding: 1.25rem var(--space-6);
+  overflow: auto;
+  max-height: calc(100dvh - 8rem);
+}
+body.site-dark .bp-history__headline { font-family: var(--font-mono); font-size: var(--text-12); color: var(--text-muted); }
+body.site-dark .bp-history__msg { margin: 0; padding: 0.75rem var(--space-6) 0; font-size: var(--text-13); color: var(--amber-400); }
+body.site-dark .bp-history__msg:empty { display: none; }
+body.site-dark .bp-history__rows { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 0.75rem; }
+body.site-dark .bp-history__row {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.25rem;
+  padding-bottom: 0.75rem;
+  border-bottom: var(--border-width) solid var(--border-subtle);
+}
+body.site-dark .bp-history__line { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
+body.site-dark .bp-history__rev { font-family: var(--font-mono); font-size: var(--text-13); font-weight: 500; color: var(--text-strong); }
+body.site-dark .bp-history__who { font-family: var(--font-mono); font-size: var(--text-13); color: var(--ink-100); overflow-wrap: anywhere; }
+body.site-dark .bp-history__when,
+body.site-dark .bp-history__counts,
+body.site-dark .bp-history__now { font-family: var(--font-mono); font-size: var(--text-11); color: var(--text-muted); }
+body.site-dark .bp-history__counts.has-problems { color: var(--amber-400); }
+body.site-dark .bp-history__row.is-current .bp-history__rev { color: var(--violet-400); }
+body.site-dark .bp-history__revert { margin-top: 0.25rem; }
 
 /* The inspector. */
 body.site-dark .bp-inspector { padding: 1.25rem; overflow: auto; max-height: calc(100dvh - 8rem); }

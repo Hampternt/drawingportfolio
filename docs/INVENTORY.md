@@ -194,8 +194,11 @@ Tracking issue: #29.
 - ✅ S1–S3: the model, the section (projects and plans, the public demo) and
   the editor with autosave — owner-tested 2026-11-20, merged to `master`
   2026-11-21 (#37): `docs/manifests/2026-11-10-blueprints-editor.md`
-- 💭 S4–S6: the AI read and write API behind tokens minted on the page
-  (decided 2026-11-20), and revisions. Next, now that S1–S3 have merged.
+- ✅ S4–S6: the AI read and write API behind tokens minted on the page
+  (decided 2026-11-20), and revisions — owner's go 2026-11-29, released
+  `dev → master` 2026-11-29:
+  `docs/manifests/2026-11-28-blueprints-ai-api.md` (#31), fixes in
+  `docs/manifests/2026-11-29-blueprints-review-fixes.md`.
 
 ## Infrastructure
 

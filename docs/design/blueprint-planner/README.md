@@ -1,6 +1,6 @@
 # Blueprint planner — design and open issues
 
-**Status:** S0–S3 built; S4–S6 next, with minted tokens (issue 4, decided 2026-11-20). A living design doc, not a build plan. When a slice below
+**Status:** S0–S3 built and merged (#37); S4–S6 planned and approved in `docs/manifests/2026-11-28-blueprints-ai-api.md`. A living design doc, not a build plan. When a slice below
 is picked up, it gets its own `docs/manifests/` plan.
 
 ## Goal
@@ -82,7 +82,8 @@ Factorio's ghosts and blueprint books each contribute a pattern below.
 
 - One table of plans. The payload is stored whole and carries a `rev`. A
   revisions table keeps each accepted write, so a bad AI edit is a one-row
-  revert.
+  revert. The browser's autosaves within 10 minutes of each other share one
+  row; every AI write and every revert gets its own (decided 2026-11-28).
 - **Two writers, the browser and the AI**, so last-write-wins is out. Every
   write sends `If-Match: <rev>`. A stale write gets refused, and the browser
   reloads rather than retrying.
@@ -147,10 +148,17 @@ These were the open issues. The owner answered them before the S1–S3 plan,
 | Port layout | One port per row, outputs first | Unreal-style side-by-side rows |
 | 4. Token model (decided 2026-11-20) | **Minted on the page**: shown once, `bp_` prefix, stored as a SHA-256 hash, scoped read or write and optionally to one plan, revocable | One env-var token that only rotates on a redeploy |
 
+**Decided 2026-11-28** (the S4–S6 plan, `docs/manifests/2026-11-28-blueprints-ai-api.md`):
+
+| Question | Chosen | Not chosen |
+|---|---|---|
+| What a revision is | Consecutive browser saves within 10 minutes share one revision row; every AI write and every revert gets its own. No cap | A row per autosave; the newest N per plan |
+| How the AI addresses a plan | By project and plan name, under `/api/blueprints/ai/` | Numeric ids; sharing the browser's save route |
+| How an open tab notices | Polling the plan's rev on focus and every 15 s while visible | SSE |
+
 ## Open issues
 
-None. The S4–S6 plan (AI read, AI write, revisions) is next, after S1–S3
-merge.
+None.
 
 ## Primer: the design guide and UI mockup artifact
 
@@ -217,9 +225,9 @@ boxes) and 6 (mismatch rule). Do not mark any of them decided; the owner picks.
 | S1 | **Document and model**: `blueprint-model.js` plus node tests (built: `docs/manifests/2026-11-10-blueprints-editor.md`) | Validate, add, move, connect, rename-by-name (rewriting wires), dangling count, mismatch check, nearest-port, all in the gate | 2, 3, 6 |
 | S2 | **Section scaffold** (built, same plan): the next free migration, routes, hub tile, nav, palette, `/docs` row and its "six sections" wording, projects and their plans, read-only demo for visitors | A visitor sees the demo; the owner creates projects and plans; any other plan id 404s | 1, 8 |
 | S3 | **Editor v1** (built, same plan) | The owner builds a plan in the browser: nodes, ports, wires, notes, status, undo, autosave with `If-Match` | S0, S1, S2 |
-| S4 | **AI read**: `outline.md` and the JSON export | Claude Code fetches a project's plans as context with a token | S2, 4 |
-| S5 | **AI write** | Claude Code edits a plan with `If-Match`, gets a validation summary back, and an open browser tab notices and reloads. Security review and rate limit done; a CLAUDE.md snippet to paste into other repos | S4 |
-| S6 | **Revisions** | The page lists the plan's history and can revert to any revision | S5 |
+| S4 | **AI read**: `outline.md` and the JSON export (planned: `docs/manifests/2026-11-28-blueprints-ai-api.md`) | Claude Code fetches a project's plans as context with a token | S2, 4 |
+| S5 | **AI write** (planned, same plan) | Claude Code edits a plan with `If-Match`, gets a validation summary back, and an open browser tab notices and reloads. Security review and rate limit done; a CLAUDE.md snippet to paste into other repos | S4 |
+| S6 | **Revisions** (planned, same plan) | The page lists the plan's history and can revert to any revision | S5 |
 
 **Later:**
 - the nesting UI (enter a blueprint, Ctrl-G to collapse a selection)

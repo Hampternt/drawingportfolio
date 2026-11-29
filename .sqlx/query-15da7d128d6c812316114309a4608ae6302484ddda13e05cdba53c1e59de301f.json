@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE blueprint_revisions\n             SET rev = ?, payload = ?, nodes = ?, wires = ?, dangling = ?, mismatches = ?,\n                 updated_at = datetime('now')\n             WHERE plan_id = ? AND author = 'browser'\n               AND updated_at >= datetime('now', ?)\n               AND rev = (SELECT MAX(rev) FROM blueprint_revisions WHERE plan_id = ?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 9
+    },
+    "nullable": []
+  },
+  "hash": "15da7d128d6c812316114309a4608ae6302484ddda13e05cdba53c1e59de301f"
+}

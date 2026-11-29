@@ -543,4 +543,200 @@ pub enum BlueprintSaveOutcome {
     Stale(i64),
     /// No such plan for this user.
     Missing,
+    /// The database could not answer (busy past its timeout, or an I/O
+    /// error). Nothing was written. Never read as `Missing`: the routes
+    /// answer it `503`, "try again", not `404`, "the plan is gone".
+    Failed,
+}
+
+/// Who wrote a revision of a plan. Every accepted save names one, and
+/// `db::save_blueprint_plan` stores it on the revision row it writes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BlueprintAuthor {
+    /// The editor in a signed-in tab. Consecutive browser saves within ten
+    /// minutes of each other share one revision row.
+    Browser,
+    /// An AI's PUT. The label is copied onto the row beside the id, so the
+    /// history reads the same after the token is revoked.
+    Token { id: i64, label: String },
+    /// "Revert to this" in the History tab: the payload of `of_rev`, put
+    /// back as a new rev.
+    Revert { of_rev: i64 },
+}
+
+impl BlueprintAuthor {
+    /// The word the `author` column holds.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            BlueprintAuthor::Browser => "browser",
+            BlueprintAuthor::Token { .. } => "token",
+            BlueprintAuthor::Revert { .. } => "revert",
+        }
+    }
+
+    /// What a row holds. The column's CHECK allows only the three words; a
+    /// row whose detail is missing reads as the browser, which claims least.
+    pub fn from_row(
+        kind: &str,
+        token_id: Option<i64>,
+        token_label: Option<String>,
+        reverted_rev: Option<i64>,
+    ) -> Self {
+        match (kind, token_id, token_label, reverted_rev) {
+            ("token", Some(id), Some(label), _) => BlueprintAuthor::Token { id, label },
+            ("revert", _, _, Some(of_rev)) => BlueprintAuthor::Revert { of_rev },
+            _ => BlueprintAuthor::Browser,
+        }
+    }
+
+    /// Whether an AI wrote it: the History tab marks those rows.
+    pub fn is_token(&self) -> bool {
+        matches!(self, BlueprintAuthor::Token { .. })
+    }
+
+    /// Who, as the History tab lists it: `browser`, the token's label, or
+    /// `revert of rev 3`.
+    pub fn label(&self) -> String {
+        match self {
+            BlueprintAuthor::Browser => "browser".into(),
+            BlueprintAuthor::Token { label, .. } => label.clone(),
+            BlueprintAuthor::Revert { of_rev } => format!("revert of rev {of_rev}"),
+        }
+    }
+
+    /// Who, as the "changed elsewhere" banner finishes its sentence
+    /// "Rev 5 was saved by …". This is the `by` of the `/rev` answer.
+    pub fn by(&self) -> String {
+        match self {
+            BlueprintAuthor::Browser => "the editor in another tab".into(),
+            BlueprintAuthor::Token { label, .. } => format!("the AI token {label}"),
+            BlueprintAuthor::Revert { of_rev } => format!("a revert to rev {of_rev}"),
+        }
+    }
+}
+
+/// One row of a plan's history, without its payload.
+#[derive(Debug, Clone)]
+pub struct BlueprintRevision {
+    /// The rev this revision reached. For a run of browser saves it is the
+    /// run's latest.
+    pub rev: i64,
+    pub author: BlueprintAuthor,
+    pub summary: crate::blueprint_doc::Summary,
+    /// When the run began; equal to `updated_at` for a single write.
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// What an AI token may do. `Write` also allows the PUT; both may read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenScope {
+    Read,
+    Write,
+}
+
+impl TokenScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TokenScope::Read => "read",
+            TokenScope::Write => "write",
+        }
+    }
+
+    /// What the mint form sent. Strict: anything but the two words is `None`,
+    /// and the form is refused.
+    pub fn from_form(s: &str) -> Option<Self> {
+        match s {
+            "read" => Some(TokenScope::Read),
+            "write" => Some(TokenScope::Write),
+            _ => None,
+        }
+    }
+
+    /// What a row holds. The column's CHECK allows only the two words; if a
+    /// row ever held anything else it reads as the lesser scope.
+    pub fn from_row(s: &str) -> Self {
+        match s {
+            "write" => TokenScope::Write,
+            _ => TokenScope::Read,
+        }
+    }
+}
+
+/// Which plans an AI token reaches: every plan of the owner, or exactly one.
+///
+/// Every `db.rs` function behind the AI routes takes one of these beside the
+/// owner's [`UserId`] and puts it in its `WHERE`, so a plan outside a token's
+/// reach behaves exactly like one that does not exist. A handler cannot
+/// forget the check: there is no way to call those functions without it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanReach {
+    All,
+    /// One `blueprint_plans.id`. If that plan was deleted the id matches
+    /// nothing, ever again: plan ids are never reused.
+    Only(i64),
+}
+
+impl PlanReach {
+    pub fn from_row(plan_id: Option<i64>) -> Self {
+        match plan_id {
+            None => PlanReach::All,
+            Some(id) => PlanReach::Only(id),
+        }
+    }
+
+    /// The plan id to bind into a query: `NULL` for every plan.
+    pub fn only(self) -> Option<i64> {
+        match self {
+            PlanReach::All => None,
+            PlanReach::Only(id) => Some(id),
+        }
+    }
+}
+
+/// A live token as its lookup returns it: who minted it and what it may do.
+/// Never the token or its hash.
+#[derive(Debug, Clone)]
+pub struct BlueprintTokenAuth {
+    pub id: i64,
+    pub user_id: i64,
+    pub label: String,
+    pub scope: TokenScope,
+    pub reach: PlanReach,
+}
+
+/// A token as the panel lists it. Never the token or its hash: only the
+/// prefix is kept in readable form.
+#[derive(Debug, Clone)]
+pub struct BlueprintTokenRow {
+    pub id: i64,
+    pub label: String,
+    pub prefix: String,
+    pub scope: TokenScope,
+    /// `None`: every plan. `Some`: scoped to one plan.
+    pub plan_id: Option<i64>,
+    /// "project / plan" of the plan it is scoped to. `None` when the token
+    /// reaches every plan, and also when its one plan has been deleted.
+    pub plan_name: Option<String>,
+    pub created_at: String,
+    pub last_used_at: Option<String>,
+    pub revoked_at: Option<String>,
+}
+
+/// A plan the AI asked for by name, with the ids a save will need.
+#[derive(Debug, Clone)]
+pub struct BlueprintNamedPlan {
+    pub project_id: i64,
+    pub plan_id: i64,
+    pub name: String,
+    pub payload: String,
+    pub rev: i64,
+}
+
+/// One line of the AI's index: a plan a token reaches, by its names.
+#[derive(Debug, Clone)]
+pub struct BlueprintReachedPlan {
+    pub project: String,
+    pub name: String,
+    pub rev: i64,
 }

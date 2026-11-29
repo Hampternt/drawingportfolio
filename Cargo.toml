@@ -13,7 +13,9 @@ webauthn-rs = { version = "0.5", features = ["danger-allow-state-serialisation"]
 aws-sdk-s3 = "1"
 aws-config = "1"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# raw_value: the AI's JSON export drops `layout` from a plan and writes the
+# rest back byte for byte, which needs the top level's values kept as text.
+serde_json = { version = "1", features = ["raw_value"] }
 # Blueprints: a plan is parsed with its key order kept, because a port's place
 # among its keys is its row on the node. Already in the tree through h2.
 indexmap = { version = "2", features = ["serde"] }
@@ -29,6 +31,9 @@ rgb = "0.8"
 tracing = "0.1"
 tracing-subscriber = "0.3"
 chrono = { version = "0.4.34", features = ["serde"] }  # pinned: 0.4.35+ renames Duration to TimeDelta
+# Blueprints: an AI token is stored as its SHA-256. Already in the tree
+# through other crates.
+sha2 = "0.10"
 argon2 = "0.5"  # PIN hashing for name+PIN fitness accounts; same version drinkinggame uses
 drinkinggame = { path = "drinkinggame" }
 

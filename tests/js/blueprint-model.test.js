@@ -264,7 +264,7 @@ function canvasMeasure(name, n, doc) {
   ok(FIX.cases.length >= 40, 'the fixture has ' + FIX.cases.length + ' cases');
   ok(FIX.cases.some((c) => c.ok) && FIX.cases.some((c) => !c.ok), 'and both accepted and refused ones');
   FIX.cases.forEach((c) => {
-    const doc = c.doc === 'demo' ? DEMO : c.doc;
+    const doc = c.text !== undefined ? JSON.parse(c.text) : c.doc === 'demo' ? DEMO : c.doc;
     const errs = M.validate(doc);
     if (c.ok) {
       eq(errs, [], 'accepts: ' + c.name);
@@ -404,6 +404,98 @@ function canvasMeasure(name, n, doc) {
   M.addWiredNode(g2, 'main', { node: 'a', side: 'in', port: 'in' }, [-30, 0], 'c');
   eq(g2.graphs.main.nodes.c.out, { out: 'T' }, 'and from an input called in, an output called out');
   eq(g2.graphs.main.wires, [['a.out', 'b.in'], ['c.out', 'a.in']], 'both wired');
+}
+
+// ── The poll that notices a change made elsewhere ───────────────────────────
+// The two rules blueprint-app.js's poll() runs on. They are what keeps the
+// owner from being shown "changed elsewhere" for their own save.
+{
+  const idle = { visible: true, attached: true, gone: false, paused: false, inFlight: false, polling: false, dirty: false, rev: 14 };
+  const but = (o) => Object.assign({}, idle, o);
+
+  ok(M.mayPoll(idle), 'a visible, idle tab asks');
+  ok(M.mayPoll(but({ dirty: true })), 'unsent edits do not stop it asking');
+  ok(!M.mayPoll(but({ inFlight: true })), 'it never asks while its own save is in flight');
+  ok(!M.mayPoll(but({ visible: false })), 'nor while hidden');
+  ok(!M.mayPoll(but({ polling: true })), 'nor while a question is already out');
+  ok(!M.mayPoll(but({ paused: true })), 'nor once the banner is up');
+  ok(!M.mayPoll(but({ gone: true })), 'nor after teardown');
+  ok(!M.mayPoll(but({ attached: false })), 'nor once its canvas has left the page (Back from htmx history)');
+  ok(!M.mayPoll(but({ attached: undefined })), 'and a state that does not say counts as left');
+
+  eq(M.pollVerdict(idle, 14, 15), 'clean', 'a newer rev with nothing unsaved loses nothing');
+  eq(M.pollVerdict(but({ dirty: true }), 14, 15), 'lost', 'a newer rev over unsent edits loses them');
+  eq(M.pollVerdict(idle, 14, 14), '', 'the same rev is no news');
+  eq(M.pollVerdict(idle, 14, 13), '', 'an older rev is no news');
+  // The races with the tab's own save: asked at 14, then a save went out.
+  eq(M.pollVerdict(but({ inFlight: true }), 14, 15), '', 'an answer that arrives mid-save is thrown away');
+  eq(M.pollVerdict(but({ rev: 15 }), 14, 15), '', 'so is one overtaken by a save that already landed');
+  eq(M.pollVerdict(but({ rev: 15 }), 14, 16), '', 'even if it names a rev newer still: the next poll will say');
+  eq(M.pollVerdict(but({ paused: true }), 14, 15), '', 'nothing after the banner is up');
+  eq(M.pollVerdict(but({ gone: true }), 14, 15), '', 'nothing after teardown');
+  eq(M.pollVerdict(but({ attached: false }), 14, 15), '', 'nothing once its canvas has left the page');
+  eq(M.pollVerdict(idle, 14, undefined), '', 'an answer with no rev is no news');
+  eq(M.pollVerdict(idle, 14, '15'), '', 'nor one whose rev is not a number');
+}
+
+// ── Node sizes, against the fixture the server is pinned to as well ─────────
+// On an AI's write the server places the nodes the AI added, using its own
+// copy of this arithmetic (node_size in src/blueprint_doc.rs). Both run the
+// same cases, so a placed node cannot overlap its neighbour on the canvas.
+{
+  const SIZES = JSON.parse(fs.readFileSync(join(__dirname, '..', 'fixtures', 'blueprint-node-sizes.json'), 'utf8'));
+  let n = 0;
+  SIZES.docs.forEach((c) => {
+    eq(M.validate(c.doc), [], c.name + ' is a valid plan');
+    const seen = [];
+    Object.keys(c.doc.graphs).forEach((g) => Object.keys(c.doc.graphs[g].nodes).forEach((name) => {
+      const m = M.measure(name, c.doc.graphs[g].nodes[name], c.doc);
+      eq([m.w, m.h], c.sizes[g + '/' + name], c.name + ': ' + g + '/' + name + ' is the size the server expects');
+      seen.push(g + '/' + name);
+      n++;
+    }));
+    eq(Object.keys(c.sizes).sort(), seen.sort(), c.name + ': a size for every node and no other');
+  });
+  ok(n >= 20, 'the shared size fixture covered ' + n + ' nodes');
+
+  // wrapWords splits on \s. The server's node_size splits on the same set,
+  // listed in src/blueprint_doc.rs's test_is_js_space_is_javascripts_whitespace.
+  const want = [0x9, 0xa, 0xb, 0xc, 0xd, 0x20, 0xa0, 0x1680, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000, 0xfeff];
+  for (let c = 0x2000; c <= 0x200a; c++) want.push(c);
+  want.sort((a, b) => a - b);
+  const got = [];
+  for (let c = 0; c <= 0x10ffff; c++) if (/\s/u.test(String.fromCodePoint(c))) got.push(c);
+  eq(got, want, '\\s is the set node_size splits a note on');
+}
+
+// ── Long labels on many wires cost the plan, not wires × label length ──────
+// The case the server's test_long_labels_on_many_wires_… pins too: each label
+// is folded once per check, and the tag a wire shows is cut as the server's
+// problem lines are.
+{
+  const L = 50000, W = 5000;
+  const doc = { v: 1, root: 'main', graphs: { main: { nodes: {
+    a: { kind: 'machine', out: { p: 'T'.repeat(L) } },
+    b: { kind: 'machine', in: { x: 'U'.repeat(L) } },
+  }, wires: Array.from({ length: W }, () => ['a.p', 'b.x']) } } };
+  let t = Date.now();
+  const checked = M.checkGraph(doc, 'main');
+  for (const w of checked) M.portColor(w.ft);
+  const took = Date.now() - t;
+  eq(checked.filter((w) => w.mismatch).length, W, 'every wire of the long-label plan is a mismatch');
+  ok(took < 1000, 'checking and colouring it took ' + took + ' ms');
+  const same = JSON.parse(JSON.stringify(doc));
+  same.graphs.main.nodes.b.in.x = 'T'.repeat(L);
+  t = Date.now();
+  eq(M.checkGraph(same, 'main').filter((w) => w.mismatch).length, 0, 'and none when the labels agree');
+  ok(Date.now() - t < 1000, 'which is as quick');
+  const cut = M.shownLabel('T'.repeat(L));
+  eq(Array.from(cut).length, M.SHOWN_LABEL_CHARS + 1, 'a long label is cut to the server\'s length and an ellipsis');
+  ok(cut.endsWith('…'), 'and says so');
+  eq(M.shownLabel('Vec<Row>'), 'Vec<Row>', 'an ordinary label is whole');
+  eq(M.shownLabel('😀'.repeat(M.SHOWN_LABEL_CHARS)), '😀'.repeat(M.SHOWN_LABEL_CHARS), 'counted in code points, as Rust counts chars');
+  eq(Array.from(M.shownLabel('😀'.repeat(M.SHOWN_LABEL_CHARS + 1))).length, M.SHOWN_LABEL_CHARS + 1, 'and cut in them');
+  eq(M.portColor('Vec<Row>'), M.portColor(' vec<row> '), 'colours still fold case and spaces');
 }
 
 console.log((fails ? fails + ' FAILED, ' : '') + checks + ' checks' + (fails ? '' : ', all passed'));

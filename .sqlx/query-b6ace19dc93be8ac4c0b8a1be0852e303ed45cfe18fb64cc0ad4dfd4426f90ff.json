@@ -1,0 +1,86 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT r.rev as \"rev!\", r.author as \"author!\", r.token_id, r.token_label,\n                  r.reverted_rev, r.nodes, r.wires, r.dangling, r.mismatches,\n                  CASE WHEN r.nodes IS NULL THEN r.payload END as \"uncounted: String\",\n                  r.created_at as \"created_at!\", r.updated_at as \"updated_at!\"\n           FROM blueprint_revisions r\n           JOIN blueprint_plans pl ON pl.id = r.plan_id\n           JOIN blueprint_projects p ON p.id = pl.project_id\n           WHERE r.plan_id = ? AND pl.project_id = ? AND p.user_id = ?\n           ORDER BY r.rev DESC",
+  "describe": {
+    "columns": [
+      {
+        "name": "rev!",
+        "ordinal": 0,
+        "type_info": "Integer"
+      },
+      {
+        "name": "author!",
+        "ordinal": 1,
+        "type_info": "Text"
+      },
+      {
+        "name": "token_id",
+        "ordinal": 2,
+        "type_info": "Integer"
+      },
+      {
+        "name": "token_label",
+        "ordinal": 3,
+        "type_info": "Text"
+      },
+      {
+        "name": "reverted_rev",
+        "ordinal": 4,
+        "type_info": "Integer"
+      },
+      {
+        "name": "nodes",
+        "ordinal": 5,
+        "type_info": "Integer"
+      },
+      {
+        "name": "wires",
+        "ordinal": 6,
+        "type_info": "Integer"
+      },
+      {
+        "name": "dangling",
+        "ordinal": 7,
+        "type_info": "Integer"
+      },
+      {
+        "name": "mismatches",
+        "ordinal": 8,
+        "type_info": "Integer"
+      },
+      {
+        "name": "uncounted: String",
+        "ordinal": 9,
+        "type_info": "Null"
+      },
+      {
+        "name": "created_at!",
+        "ordinal": 10,
+        "type_info": "Text"
+      },
+      {
+        "name": "updated_at!",
+        "ordinal": 11,
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      null,
+      false,
+      false
+    ]
+  },
+  "hash": "b6ace19dc93be8ac4c0b8a1be0852e303ed45cfe18fb64cc0ad4dfd4426f90ff"
+}

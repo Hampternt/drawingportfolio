@@ -14,8 +14,16 @@
 --                     label), sorting-board, and scratch (empty)
 --   garden-sensor     no plans: the empty-project state
 -- Re-running replaces the previous seed: it deletes the owner's projects of
--- those two names and their plans first.
+-- those two names, their plans and those plans' revisions first.
+--
+-- Every seeded plan ends with one revision, its rev 1, as a plan made in the
+-- app has (migration 027). The last statement here is that migration's own
+-- backfill: plain SQL cannot count a document, so the counts are left NULL
+-- and the History tab counts them when it reads the row.
 BEGIN;
+DELETE FROM blueprint_revisions WHERE plan_id IN (
+  SELECT pl.id FROM blueprint_plans pl JOIN blueprint_projects p ON p.id = pl.project_id
+  WHERE p.name IN ('drawingportfolio', 'garden-sensor') AND p.user_id = (SELECT id FROM users WHERE is_owner = 1));
 DELETE FROM blueprint_plans WHERE project_id IN (
   SELECT id FROM blueprint_projects
   WHERE name IN ('drawingportfolio', 'garden-sensor') AND user_id = (SELECT id FROM users WHERE is_owner = 1));
@@ -35,4 +43,8 @@ INSERT INTO blueprint_plans (project_id, name, payload, rev)
 INSERT INTO blueprint_plans (project_id, name, payload, rev)
   SELECT id, 'scratch', '{"v":1,"root":"main","graphs":{"main":{"nodes":{},"wires":[]}},"layout":{}}', 1
   FROM blueprint_projects WHERE name = 'drawingportfolio' AND user_id = (SELECT id FROM users WHERE is_owner = 1);
+INSERT INTO blueprint_revisions (plan_id, rev, payload, author, created_at, updated_at)
+  SELECT pl.id, pl.rev, pl.payload, 'browser', pl.updated_at, pl.updated_at
+  FROM blueprint_plans pl
+  WHERE NOT EXISTS (SELECT 1 FROM blueprint_revisions r WHERE r.plan_id = pl.id AND r.rev = pl.rev);
 COMMIT;

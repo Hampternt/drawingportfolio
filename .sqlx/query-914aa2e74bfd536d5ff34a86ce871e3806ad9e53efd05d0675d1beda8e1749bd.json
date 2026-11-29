@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM blueprint_revisions\n             WHERE plan_id IN (SELECT id FROM blueprint_plans WHERE project_id = ?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "914aa2e74bfd536d5ff34a86ce871e3806ad9e53efd05d0675d1beda8e1749bd"
+}

@@ -1,6 +1,8 @@
 pub mod admin;
 pub mod auth;
 pub mod blueprint;
+pub mod blueprint_ai;
+pub mod blueprint_tokens;
 pub mod cv;
 pub mod docs;
 pub mod feed;

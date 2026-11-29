@@ -34,8 +34,9 @@
 //! it came from. The tests at the end of this file show both: the module
 //! refusing, and serde_json's own `Value` still behaving as described.
 
+use indexmap::IndexMap;
 use serde::de::{DeserializeSeed, Deserializer, Error as _, MapAccess, SeqAccess, Visitor};
-use serde_json::{Map, Number, Value};
+use serde_json::{value::RawValue, Map, Number, Value};
 use std::fmt;
 
 /// The object key serde_json reserves for its own use. The crate does not
@@ -153,6 +154,20 @@ pub fn option<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error
 pub fn is_plain(bytes: &[u8]) -> bool {
     let mut de = serde_json::Deserializer::from_slice(bytes);
     Tree.deserialize(&mut de).is_ok() && de.end().is_ok()
+}
+
+/// A JSON object's top level, each value kept as the text it was, for a
+/// reader that writes the values back byte for byte (a Blueprints plan,
+/// whose key order inside a node is its rows). No `Value` is built, so the
+/// text inside the values is not looked at here: whoever reads a value next
+/// reads it through this module, as `blueprint_doc::parse` does a plan. A
+/// top-level key that is the reserved one is refused.
+pub fn top_level(text: &str) -> serde_json::Result<IndexMap<String, Box<RawValue>>> {
+    let top: IndexMap<String, Box<RawValue>> = serde_json::from_str(text)?;
+    if top.contains_key(RESERVED) {
+        return Err(serde_json::Error::custom(REFUSED));
+    }
+    Ok(top)
 }
 
 #[cfg(test)]
@@ -330,6 +345,23 @@ mod tests {
         // The key's text as a value is nothing.
         let as_text = serde_json::json!({ "a": RESERVED }).to_string();
         assert!(is_plain(as_text.as_bytes()));
+    }
+
+    #[test]
+    fn test_top_level_keeps_each_value_as_its_text() {
+        let top = top_level(r#"{"b": {"z":1,  "a":2}, "a": [3, 1], "b2": "x"}"#).unwrap();
+        assert_eq!(top.keys().collect::<Vec<_>>(), ["b", "a", "b2"]);
+        assert_eq!(top["b"].get(), r#"{"z":1,  "a":2}"#);
+        assert_eq!(top["a"].get(), "[3, 1]");
+        for bad in ["[1]", "1", "{", "{} x"] {
+            assert!(top_level(bad).is_err(), "{bad:?}");
+        }
+        // The reserved key at the top is refused; inside a value it is the
+        // next reader's to refuse.
+        assert!(top_level(&wrapped("1")).is_err());
+        let inside = format!(r#"{{"a":{}}}"#, wrapped("1"));
+        assert!(top_level(&inside).is_ok());
+        assert!(from_str(&inside).is_err());
     }
 
     // ── Deeply nested input ─────────────────────────────────────────────────

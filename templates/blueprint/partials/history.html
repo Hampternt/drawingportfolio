@@ -1,0 +1,25 @@
+{# The History tab: every revision of the plan, newest first. Rendered by
+   Askama into the plan page and again, on its own, after each save. A run of
+   browser saves is one row; an AI's write and a revert each have their own.
+   The newest row is the plan as it stands, so it has no button. #}
+<div class="bp-history" id="bp-history" role="region" aria-label="Plan history">
+  <p class="bp-history__headline">{{ rows.len() }} {% if rows.len() == 1 %}revision{% else %}revisions{% endif %} · times in UTC</p>
+  <ol class="bp-history__rows">
+    {% for r in rows %}
+    <li class="bp-history__row{% if r.is_current %} is-current{% endif %}">
+      <span class="bp-history__line">
+        <strong class="bp-history__rev">rev {{ r.rev }}</strong>
+        {% if r.is_token %}<span class="bp-badge bp-badge--building">AI</span>{% endif %}
+        <span class="bp-history__who">{{ r.who }}</span>
+      </span>
+      <span class="bp-history__when">{{ r.when }}</span>
+      <span class="bp-history__counts{% if r.has_problems %} has-problems{% endif %}">{{ r.counts }}</span>
+      {% if r.is_current %}
+      <span class="bp-history__now">the plan as it stands</span>
+      {% else %}
+      <button type="button" class="hm-btn hm-btn--sm hm-btn--secondary bp-history__revert" data-bp-revert="{{ r.revert_url }}" data-bp-revert-rev="{{ r.rev }}">Revert to this</button>
+      {% endif %}
+    </li>
+    {% endfor %}
+  </ol>
+</div>

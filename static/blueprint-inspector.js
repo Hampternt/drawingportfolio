@@ -26,6 +26,7 @@
   function create(rootEl, M, api) {
     var box = rootEl.querySelector('#bp-inspector');
     var outlineWrap = rootEl.querySelector('#bp-outline-wrap');
+    var historyWrap = rootEl.querySelector('#bp-history-wrap');
     var tabs = Array.prototype.slice.call(rootEl.querySelectorAll('[data-bp-tab]'));
     var current = null;   // the machine shown
     var error = '';       // the last refusal, until the next edit succeeds
@@ -45,6 +46,7 @@
     function setTab(t) {
       box.hidden = t !== 'inspect';
       outlineWrap.hidden = t !== 'outline';
+      if (historyWrap) historyWrap.hidden = t !== 'history';
       tabs.forEach(function (b) { b.setAttribute('aria-pressed', b.dataset.bpTab === t ? 'true' : 'false'); });
     }
     tabs.forEach(function (b) { b.addEventListener('click', function () { setTab(b.dataset.bpTab); }); });
@@ -326,7 +328,9 @@
     function open(f, screen, w) {
       if (!api.editable()) return;
       var n = api.doc().graphs[api.graph()].nodes[f.node];
-      var type = n && n[f.side] ? n[f.side][f.port] : '?';
+      // Shown as the wire's tag shows it: a long label is cut, or it runs
+      // past the chooser's edge. The new port still gets the label whole.
+      var type = M.shownLabel(n && n[f.side] ? n[f.side][f.port] : '?');
       from = { node: f.node, side: f.side, port: f.port };
       world = w;
       labelEl.textContent = 'wired to ' + f.node + '.' + f.port + ' · ' + type;

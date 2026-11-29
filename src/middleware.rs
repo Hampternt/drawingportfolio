@@ -1,12 +1,13 @@
 use crate::{
-    db,
-    models::{Session, UserId},
+    blueprint_token, db,
+    models::{PlanReach, Session, TokenScope, UserId},
     AppState,
 };
 use axum::{
     extract::{ConnectInfo, FromRequestParts},
-    http::{request::Parts, StatusCode},
+    http::{header, request::Parts, StatusCode},
     response::{IntoResponse, Redirect},
+    Json,
 };
 use std::{net::SocketAddr, sync::Arc};
 
@@ -239,6 +240,131 @@ impl FromRequestParts<Arc<AppState>> for OptionalOwner {
     }
 }
 
+/// Extractor: requires a live Blueprints AI token in `Authorization: Bearer`.
+///
+/// This is the only gate on `/api/blueprints/ai/…`, and it is a different
+/// kind of credential from everything above, kept apart in both directions:
+///
+/// - **It reads the `Authorization` header and nothing else.** It never looks
+///   at a cookie, so the owner's session alone gets `401` here. A browser
+///   sends cookies on its own, to any request a page can cause; a bearer
+///   header has to be put there on purpose.
+/// - **No session extractor accepts a token.** They read the cookie only, so
+///   a token never opens a page.
+///
+/// Every refusal is the same `401`: no header, a scheme other than `Bearer`,
+/// something that is not token-shaped, a token nobody minted, a revoked one,
+/// one whose user is no longer the owner. The answer is decided here, before
+/// any handler looks a plan up, so it says nothing about what exists.
+///
+/// It carries what the token may do. `owner` scopes every query, as
+/// [`RequireOwner`]'s id does, and `reach` narrows it to one plan when the
+/// token was minted for one. A successful lookup marks the token used.
+///
+/// Nothing here logs the header or the token. A refusal logs that it
+/// happened, and nothing the request sent.
+pub struct BlueprintToken {
+    /// The token's row id: who wrote, for the revision history.
+    pub id: i64,
+    pub label: String,
+    pub scope: TokenScope,
+    pub reach: PlanReach,
+    pub owner: UserId,
+}
+
+/// The one answer to every request without a live token.
+fn token_refused() -> axum::response::Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        [(header::WWW_AUTHENTICATE, "Bearer")],
+        Json(serde_json::json!({
+            "errors": ["send a live Blueprints token as Authorization: Bearer bp_…"]
+        })),
+    )
+        .into_response()
+}
+
+/// Whether an AI path is one the routes could serve: no `.` or `..` segment
+/// and no `%` escape. Project and plan names are slugs, so no real AI URL
+/// has either. nginx picks its location from the *normalised* path, so
+/// `…/ai/../outline.md` would match no rate-limited location there, while
+/// axum routes the raw path to an AI route; refusing it here, before the
+/// token is looked up, keeps such a request away from the database.
+fn plain_ai_path(path: &str) -> bool {
+    !path.contains('%') && !path.split('/').any(|s| s == "." || s == "..")
+}
+
+/// The AI routes' `404`, for a path no route could serve.
+fn no_such_ai_path() -> axum::response::Response {
+    (
+        StatusCode::NOT_FOUND,
+        Json(serde_json::json!({ "errors": ["no such project or plan for this token"] })),
+    )
+        .into_response()
+}
+
+/// The answer when the database could not answer: `503` with `Retry-After`,
+/// "try again shortly". Never the `401` ("revoked") or `404` ("gone") that a
+/// lookup's `None` would read as: those tell an AI to stop and the editor
+/// that its plan was deleted. Decided before any plan is looked up, so it
+/// says no more about what exists than the `401` does.
+pub fn db_unavailable() -> axum::response::Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [(header::RETRY_AFTER, "5")],
+        Json(serde_json::json!({
+            "errors": ["the database is busy: try again in a few seconds"]
+        })),
+    )
+        .into_response()
+}
+
+/// The token an `Authorization: Bearer <token>` header carries, if it is
+/// shaped like one. The scheme's case does not matter (RFC 9110); everything
+/// about the token does.
+fn bearer_token(parts: &Parts) -> Option<&str> {
+    let value = parts.headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    let (scheme, token) = value.split_once(' ')?;
+    (scheme.eq_ignore_ascii_case("bearer") && blueprint_token::is_well_formed(token))
+        .then_some(token)
+}
+
+impl FromRequestParts<Arc<AppState>> for BlueprintToken {
+    type Rejection = axum::response::Response;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &Arc<AppState>,
+    ) -> Result<Self, Self::Rejection> {
+        if !plain_ai_path(parts.uri.path()) {
+            tracing::warn!("refused an AI request for a path with a dot segment or an escape");
+            return Err(no_such_ai_path());
+        }
+        let Some(token) = bearer_token(parts) else {
+            tracing::warn!("refused an AI request with no bearer token");
+            return Err(token_refused());
+        };
+        match db::use_blueprint_token(&state.pool, &blueprint_token::hash(token)).await {
+            Ok(Some(t)) => Ok(BlueprintToken {
+                id: t.id,
+                label: t.label,
+                scope: t.scope,
+                reach: t.reach,
+                owner: UserId(t.user_id),
+            }),
+            Ok(None) => {
+                tracing::warn!("refused an AI request with an unknown or revoked token");
+                Err(token_refused())
+            }
+            // db.rs logs the error itself; nothing here formats anything.
+            Err(_) => {
+                tracing::warn!("answered an AI request 503: the token lookup failed");
+                Err(db_unavailable())
+            }
+        }
+    }
+}
+
 pub fn extract_session_cookie(parts: &Parts) -> Option<String> {
     let cookies = parts.headers.get("cookie")?.to_str().ok()?;
     for cookie in cookies.split(';') {
@@ -325,6 +451,18 @@ mod tests {
                 }),
             )
             .route("/local", get(|_: LocalhostOnly| async { "ok" }))
+            .route(
+                "/ai",
+                get(|t: BlueprintToken| async move {
+                    format!(
+                        "{} {} {:?} owner {}",
+                        t.label,
+                        t.scope.as_str(),
+                        t.reach,
+                        t.owner.get()
+                    )
+                }),
+            )
             .with_state(state);
         (router, pool)
     }
@@ -417,6 +555,459 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(String::from_utf8_lossy(&body), want, "{cookie:?}");
+        }
+    }
+
+    // ── BlueprintToken ──────────────────────────────────────────────────────
+
+    /// Mints a token for the owner straight into the table, as the panel's
+    /// handler does, and returns the token and its row id.
+    async fn minted(
+        pool: &crate::db::DbPool,
+        label: &str,
+        scope: TokenScope,
+        reach: PlanReach,
+    ) -> (String, i64) {
+        let owner = UserId(crate::db::get_owner_user_id(pool).await.unwrap());
+        let m = blueprint_token::mint();
+        let id =
+            crate::db::create_blueprint_token(pool, owner, label, &m.prefix, &m.hash, scope, reach)
+                .await
+                .unwrap()
+                .expect("token stored");
+        (m.token, id)
+    }
+
+    async fn ai(app: &Router, headers: &[(&str, &str)]) -> (StatusCode, String) {
+        let mut b = Request::builder().method("GET").uri("/ai");
+        for (k, v) in headers {
+            b = b.header(*k, *v);
+        }
+        let resp = app
+            .clone()
+            .oneshot(b.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = resp.status();
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, String::from_utf8_lossy(&body).into_owned())
+    }
+
+    #[tokio::test]
+    async fn test_a_live_token_carries_its_label_scope_reach_and_owner() {
+        let (app, pool) = app_with_pool().await;
+        let owner = crate::db::get_owner_user_id(&pool).await.unwrap();
+        let (token, _) = minted(&pool, "laptop", TokenScope::Write, PlanReach::All).await;
+        let (status, body) = ai(&app, &[("authorization", &format!("Bearer {token}"))]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, format!("laptop write All owner {owner}"));
+        // The scheme's case is not part of the secret.
+        let (status, _) = ai(&app, &[("authorization", &format!("bearer {token}"))]).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    /// Every way of not having a live token gets the same answer, so the
+    /// answer says nothing about which tokens exist.
+    #[tokio::test]
+    async fn test_every_request_without_a_live_token_gets_the_same_401() {
+        let (app, pool) = app_with_pool().await;
+        let (token, _) = minted(&pool, "laptop", TokenScope::Read, PlanReach::All).await;
+        // Positive control: the token works before any of the refusals.
+        let bearer = format!("Bearer {token}");
+        assert_eq!(
+            ai(&app, &[("authorization", &bearer)]).await.0,
+            StatusCode::OK
+        );
+
+        let (revoked, revoked_id) = minted(&pool, "old", TokenScope::Read, PlanReach::All).await;
+        let owner = UserId(crate::db::get_owner_user_id(&pool).await.unwrap());
+        assert!(crate::db::revoke_blueprint_token(&pool, revoked_id, owner)
+            .await
+            .unwrap());
+        let never_minted = blueprint_token::mint().token;
+
+        let cases: Vec<(&str, Vec<(&str, String)>)> = vec![
+            ("no header", vec![]),
+            (
+                "wrong scheme",
+                vec![("authorization", format!("Basic {token}"))],
+            ),
+            (
+                "token scheme",
+                vec![("authorization", format!("Token {token}"))],
+            ),
+            ("no scheme", vec![("authorization", token.clone())]),
+            ("empty bearer", vec![("authorization", "Bearer ".into())]),
+            (
+                "garbage",
+                vec![("authorization", "Bearer bp_nonsense".into())],
+            ),
+            (
+                "two spaces",
+                vec![("authorization", format!("Bearer  {token}"))],
+            ),
+            (
+                "trailing text",
+                vec![("authorization", format!("Bearer {token} x"))],
+            ),
+            (
+                "unknown",
+                vec![("authorization", format!("Bearer {never_minted}"))],
+            ),
+            (
+                "revoked",
+                vec![("authorization", format!("Bearer {revoked}"))],
+            ),
+            ("in a cookie", vec![("cookie", format!("session={token}"))]),
+            ("in another header", vec![("x-api-key", token.clone())]),
+        ];
+        let mut answers = std::collections::HashSet::new();
+        for (name, headers) in cases {
+            let headers: Vec<(&str, &str)> =
+                headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            let (status, body) = ai(&app, &headers).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{name}");
+            answers.insert(body);
+        }
+        assert_eq!(answers.len(), 1, "the refusals differ: {answers:?}");
+    }
+
+    /// The other half of "a cookie never satisfies an AI route": the owner's
+    /// own session, which opens every Blueprints page, is not a token.
+    #[tokio::test]
+    async fn test_the_owners_session_cookie_is_not_a_token() {
+        let (app, pool) = app_with_pool().await;
+        let owner = crate::db::get_owner_user_id(&pool).await.unwrap();
+        crate::db::create_session(&pool, "owner-sess", "2099-01-01 00:00:00", owner).await;
+        let (status, _) = ai(&app, &[("cookie", "session=owner-sess")]).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _) = ai(&app, &[("authorization", "Bearer owner-sess")]).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    /// And the reverse: no session extractor takes a token, wherever it is
+    /// put. `/maybe-owner` never rejects, so it must say "nobody".
+    #[tokio::test]
+    async fn test_a_token_is_not_a_session() {
+        let (app, pool) = app_with_pool().await;
+        let (token, _) = minted(&pool, "laptop", TokenScope::Write, PlanReach::All).await;
+        for (k, v) in [
+            ("authorization", format!("Bearer {token}")),
+            ("cookie", format!("session={token}")),
+        ] {
+            for uri in ["/session", "/admin", "/owner"] {
+                let req = Request::builder()
+                    .uri(uri)
+                    .header(k, &v)
+                    .body(Body::empty())
+                    .unwrap();
+                let resp = app.clone().oneshot(req).await.unwrap();
+                assert_eq!(resp.status(), StatusCode::SEE_OTHER, "{uri} {k}");
+            }
+            let req = Request::builder()
+                .uri("/maybe-owner")
+                .header(k, &v)
+                .body(Body::empty())
+                .unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert_eq!(String::from_utf8_lossy(&body), "nobody", "{k}");
+        }
+    }
+
+    /// Revoking takes effect on the very next request, and a refused request
+    /// does not count as a use.
+    #[tokio::test]
+    async fn test_revoking_refuses_the_next_request() {
+        let (app, pool) = app_with_pool().await;
+        let owner = UserId(crate::db::get_owner_user_id(&pool).await.unwrap());
+        let (token, id) = minted(&pool, "laptop", TokenScope::Read, PlanReach::All).await;
+        let bearer = format!("Bearer {token}");
+        let row = &crate::db::list_blueprint_tokens(&pool, owner).await[0];
+        assert!(row.last_used_at.is_none(), "unused until its first request");
+
+        assert_eq!(
+            ai(&app, &[("authorization", &bearer)]).await.0,
+            StatusCode::OK
+        );
+        // The touch runs in a task of its own, after the answer.
+        // One touch at a time, process-wide (other tests run alongside): a
+        // token still due is touched by a later request if not by this one.
+        let mut used = false;
+        for _ in 0..50 {
+            ai(&app, &[("authorization", &bearer)]).await;
+            if crate::db::list_blueprint_tokens(&pool, owner).await[0]
+                .last_used_at
+                .is_some()
+            {
+                used = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(used, "a request marks it used");
+
+        assert!(crate::db::revoke_blueprint_token(&pool, id, owner)
+            .await
+            .unwrap());
+        assert_eq!(
+            ai(&app, &[("authorization", &bearer)]).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    /// A token is the owner's or it is nothing. The lookup requires
+    /// `is_owner` on the token's user, so a token whose user stops being the
+    /// owner is refused even though its row is live.
+    #[tokio::test]
+    async fn test_a_token_whose_user_is_not_the_owner_is_refused() {
+        let (app, pool) = app_with_pool().await;
+        let (token, _) = minted(&pool, "laptop", TokenScope::Write, PlanReach::All).await;
+        let bearer = format!("Bearer {token}");
+        assert_eq!(
+            ai(&app, &[("authorization", &bearer)]).await.0,
+            StatusCode::OK
+        );
+
+        // Nothing in the app can demote the owner, so the test does it to
+        // the row directly.
+        sqlx::query("UPDATE users SET is_owner = 0, is_admin = 1 WHERE is_owner = 1")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            ai(&app, &[("authorization", &bearer)]).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+
+        // Nor does a row that names a plain member work, however it got there.
+        let sam = crate::db::create_user(&pool, "sam", "hash").await.unwrap();
+        let m = blueprint_token::mint();
+        crate::db::create_blueprint_token(
+            &pool,
+            UserId(sam),
+            "planted",
+            &m.prefix,
+            &m.hash,
+            TokenScope::Write,
+            PlanReach::All,
+        )
+        .await
+        .unwrap()
+        .expect("stored");
+        let planted = format!("Bearer {}", m.token);
+        assert_eq!(
+            ai(&app, &[("authorization", &planted)]).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    /// Every call of a logging or printing macro in `code`, whole: from its
+    /// name to its closing bracket, however rustfmt wraps it.
+    fn log_calls(code: &str) -> Vec<String> {
+        const MACROS: [&str; 12] = [
+            "tracing::",
+            "log::",
+            "println!",
+            "eprintln!",
+            "print!",
+            "eprint!",
+            "dbg!",
+            "error!",
+            "warn!",
+            "info!",
+            "debug!",
+            "trace!",
+        ];
+        let bytes = code.as_bytes();
+        let mut calls = Vec::new();
+        let mut i = 0;
+        while i < code.len() {
+            let Some(m) = MACROS.iter().find(|m| code[i..].starts_with(*m)) else {
+                i += code[i..].chars().next().map_or(1, char::len_utf8);
+                continue;
+            };
+            let prev = code[..i].chars().next_back();
+            let Some(open) = code[i..].find('(').map(|o| i + o) else {
+                break;
+            };
+            // `tracing::warn!(`, not `tracing::Level` or `my_error!(`.
+            let name = &code[i..open];
+            let is_call = name.ends_with('!')
+                && !prev.is_some_and(|c| c.is_alphanumeric() || c == '_')
+                && name
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || "_:!".contains(c));
+            if !is_call {
+                i += m.len();
+                continue;
+            }
+            let (mut level, mut j, mut in_str) = (0, open, false);
+            while j < bytes.len() {
+                let c = bytes[j];
+                if in_str {
+                    if c == b'\\' {
+                        j += 1;
+                    } else if c == b'"' {
+                        in_str = false;
+                    }
+                } else if c == b'"' {
+                    in_str = true;
+                } else if c == b'(' {
+                    level += 1;
+                } else if c == b')' {
+                    level -= 1;
+                    if level == 0 {
+                        break;
+                    }
+                }
+                j += 1;
+            }
+            calls.push(code[i..=j.min(code.len() - 1)].to_string());
+            i = j + 1;
+        }
+        calls
+    }
+
+    /// The text of a macro call's arguments outside its string literals, and
+    /// the `{…}` placeholders inside them.
+    fn code_and_placeholders(call: &str) -> (String, Vec<String>) {
+        let args = &call[call.find('(').unwrap() + 1..];
+        let (mut code, mut holes, mut in_str, mut hole) =
+            (String::new(), Vec::new(), false, None::<String>);
+        let mut chars = args.chars().peekable();
+        while let Some(c) = chars.next() {
+            match (in_str, c) {
+                (true, '\\') => {
+                    chars.next();
+                }
+                (true, '"') => in_str = false,
+                (true, '{') => hole = Some(String::new()),
+                (true, '}') => holes.extend(hole.take()),
+                (true, c) => {
+                    if let Some(h) = hole.as_mut() {
+                        h.push(c);
+                    }
+                }
+                (false, '"') => in_str = true,
+                (false, c) => code.push(c),
+            }
+        }
+        (code, holes)
+    }
+
+    /// In the token extractor: only a fixed sentence, no field, no argument.
+    fn extractor_log_problems(code: &str) -> Vec<String> {
+        log_calls(code)
+            .into_iter()
+            .filter(|call| {
+                let (code, holes) = code_and_placeholders(call);
+                let code: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+                !holes.is_empty() || code != ")" || !call.contains('"')
+            })
+            .collect()
+    }
+
+    /// Anywhere that holds a token: no call names it.
+    fn token_log_problems(code: &str) -> Vec<String> {
+        const SECRET: [&str; 6] = [
+            "token",
+            "minted",
+            "headers",
+            "parts",
+            "authorization",
+            "bearer",
+        ];
+        log_calls(code)
+            .into_iter()
+            .filter(|call| {
+                let (code, holes) = code_and_placeholders(call);
+                let words = code
+                    .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                    .chain(
+                        holes
+                            .iter()
+                            .flat_map(|h| h.split(|c: char| !(c.is_alphanumeric() || c == '_'))),
+                    )
+                    .map(str::to_ascii_lowercase)
+                    .collect::<Vec<_>>();
+                SECRET.iter().any(|s| words.iter().any(|w| w == s))
+            })
+            .collect()
+    }
+
+    /// The module's promise that nothing logs a token rests on there being
+    /// no place that formats one. The extractor logs fixed sentences only;
+    /// the mint, the AI routes and `blueprint_token.rs`, which hold the
+    /// token or the request's headers, never name either in a log call.
+    #[test]
+    fn test_the_token_extractor_logs_nothing_the_request_sent() {
+        let src = include_str!("middleware.rs");
+        let start = src.find("pub struct BlueprintToken").unwrap();
+        let end = src.find("pub fn extract_session_cookie").unwrap();
+        let extractor = &src[start..end];
+        assert!(
+            log_calls(extractor).len() >= 4,
+            "{:?}",
+            log_calls(extractor)
+        );
+        assert_eq!(extractor_log_problems(extractor), Vec::<String>::new());
+        assert!(!extractor.contains("extract_session_cookie"));
+        assert!(!extractor.contains("COOKIE"));
+        assert!(!extractor.contains("\"cookie\""));
+
+        for (name, src) in [
+            ("blueprint_token.rs", include_str!("blueprint_token.rs")),
+            (
+                "routes/blueprint_tokens.rs",
+                include_str!("routes/blueprint_tokens.rs"),
+            ),
+            (
+                "routes/blueprint_ai.rs",
+                include_str!("routes/blueprint_ai.rs"),
+            ),
+        ] {
+            let code = &src[..src.find("#[cfg(test)]").unwrap_or(src.len())];
+            assert_eq!(token_log_problems(code), Vec::<String>::new(), "{name}");
+        }
+    }
+
+    /// The sweeps above catch the usual ways of logging a token: a field, a
+    /// wrapped call, a placeholder, `println!` and `dbg!`.
+    #[test]
+    fn test_the_log_sweeps_catch_each_shape() {
+        for bad in [
+            "tracing::warn!(token = %token, \"refused\");",
+            "tracing::warn!(auth = ?parts.headers.get(header::AUTHORIZATION), \"refused\");",
+            "tracing::warn!(\n    \"refused {}\",\n    token\n);",
+            "tracing::warn!(\"refused {token}\");",
+            "println!(\"{}\", token);",
+            "dbg!(token);",
+            "eprintln!(\"refused: {}\", e);",
+        ] {
+            assert!(!extractor_log_problems(bad).is_empty(), "{bad}");
+        }
+        assert!(extractor_log_problems("tracing::warn!(\"refused an AI request\");").is_empty());
+
+        for bad in [
+            "tracing::info!(\"minted {}\", minted.token);",
+            "tracing::info!(\"minted {token}\");",
+            "tracing::debug!(?headers, \"request\");",
+            "dbg!(&parts);",
+            "println!(\"{:?}\", bearer);",
+        ] {
+            assert!(!token_log_problems(bad).is_empty(), "{bad}");
+        }
+        for fine in [
+            "tracing::error!(\"could not mint a Blueprints token: {e}\");",
+            "tracing::error!(\"{what}: {e}\");",
+            "tracing::warn!(\"refused an AI request with no bearer token\");",
+        ] {
+            assert!(token_log_problems(fine).is_empty(), "{fine}");
         }
     }
 

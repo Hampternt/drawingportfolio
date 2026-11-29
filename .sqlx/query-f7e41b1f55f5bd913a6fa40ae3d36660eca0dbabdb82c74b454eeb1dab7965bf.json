@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE blueprint_tokens\n         SET revoked_at = COALESCE(revoked_at, datetime('now'))\n         WHERE id = ? AND user_id = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "f7e41b1f55f5bd913a6fa40ae3d36660eca0dbabdb82c74b454eeb1dab7965bf"
+}

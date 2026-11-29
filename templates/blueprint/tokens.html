@@ -1,0 +1,134 @@
+{% extends "blueprint/owner.html" %}
+
+{% block title %}AI access · Blueprints{% endblock %}
+
+{# Right after a mint this page holds a token, and three things keep it from
+   being shown a second time:
+   - hx-history="false": htmx snapshots a page into localStorage when a
+     boosted navigation leaves it, unless the page says not to. With it off,
+     Back after a boosted navigation fetches the page again, and a fetched
+     page never shows a token.
+   - Cache-Control: no-store, on the mint's answer and on this page's GET,
+     so neither is kept by the HTTP cache, and most browsers keep the page
+     out of their back/forward cache too.
+   - static/blueprint-tokens.js removes the token on pagehide, for a browser
+     that keeps a no-store page in its back/forward cache anyway: what it
+     freezes holds no token. #}
+{% block bp_attrs %}hx-history="false"{% endblock %}
+
+{% block bp_main %}
+<div class="bp-main bp-panel bp-tokens">
+  <div class="bp-tokens__head">
+    <span class="hm-eyebrow">blueprints · ai access</span>
+    <h1 class="bp-panel__title">AI access<span class="bp-tokens__dot">.</span></h1>
+    <p class="bp-panel__text">A token lets Claude Code read your plans as context, or edit them so they stay true to what was built. A token never opens this page, and a signed-in cookie never satisfies the AI routes.</p>
+  </div>
+
+  <form class="bp-mint" method="post" action="/blueprints/tokens" aria-labelledby="bp-mint-title">
+    <h2 class="bp-tokens__h2" id="bp-mint-title">Mint a token</h2>
+    <div class="bp-mint__grid">
+      <div class="bp-mint__field">
+        <label class="bp-mint__label" for="bp-tok-label">Label</label>
+        <input class="bp-mint__input" id="bp-tok-label" name="label" placeholder="laptop-claude"
+               autocomplete="off" required maxlength="64"{% if !error.is_empty() %} aria-describedby="bp-mint-error"{% endif %}>
+      </div>
+      <fieldset class="bp-mint__field bp-mint__scope">
+        <legend class="bp-mint__label">Scope</legend>
+        <label class="bp-mint__radio"><input type="radio" name="scope" value="read" checked> read · outline and JSON</label>
+        <label class="bp-mint__radio"><input type="radio" name="scope" value="write"> write · also PUT a plan</label>
+      </fieldset>
+      <div class="bp-mint__field">
+        <label class="bp-mint__label" for="bp-tok-plan">Plans it reaches</label>
+        <select class="bp-mint__input" id="bp-tok-plan" name="plan">
+          <option value="">all plans</option>
+          {% for p in plans %}
+          <option value="{{ p.id }}">{{ p.name }}</option>
+          {% endfor %}
+        </select>
+      </div>
+    </div>
+    <div class="bp-mint__foot">
+      <button type="submit" class="hm-btn hm-btn--primary">Mint token</button>
+      <span class="bp-form__hint">The token is shown once, on the next page. Only its hash is kept. The AI routes are rate limited at nginx, and every write an AI lands is kept in the plan's History, where it can be reverted.</span>
+    </div>
+    {% if !error.is_empty() %}<p class="bp-form__error" id="bp-mint-error" role="alert">{{ error }}</p>{% endif %}
+  </form>
+
+  {% if let Some(m) = minted %}
+  <div class="bp-minted" role="status">
+    <div class="bp-minted__head">
+      <h2 class="bp-minted__title">{{ m.label }} is ready</h2>
+      <span class="bp-minted__once">shown once</span>
+    </div>
+    <div class="bp-minted__row">
+      <code class="bp-minted__token" id="bp-minted-token">{{ m.token }}</code>
+      <button type="button" class="hm-btn hm-btn--secondary" data-bp-copy="bp-minted-token">Copy</button>
+    </div>
+    <p class="bp-minted__text">Only its SHA-256 hash is stored, so this page cannot show it again. Put it in the other repo’s <span class="bp-tokens__mono">.env</span> now. Lose it, and you revoke it and mint another.</p>
+  </div>
+  {% endif %}
+
+  {# What the other repo's CLAUDE.md needs, to paste as it is. The text is
+     one committed file (docs/design/blueprint-planner/claude-md-snippet.md),
+     so what the page shows is what the repo reviewed. It holds no token:
+     only the name of the variable the token goes in. #}
+  <section class="bp-snippet" aria-labelledby="bp-snippet-title">
+    <div class="bp-snippet__head">
+      <h2 class="bp-tokens__h2" id="bp-snippet-title">For the other repo’s CLAUDE.md</h2>
+      <button type="button" class="hm-btn hm-btn--sm hm-btn--secondary" data-bp-copy="bp-snippet">Copy snippet</button>
+    </div>
+    <p class="bp-panel__text">Paste this into the repo Claude Code works in, with its project and plan names filled in, and put the token in that repo’s <span class="bp-tokens__mono">.env</span> as <span class="bp-tokens__mono">BLUEPRINTS_TOKEN</span>.</p>
+    <pre class="bp-snippet__text" id="bp-snippet" tabindex="0">{{ snippet }}</pre>
+  </section>
+
+  <section class="bp-toklist" aria-labelledby="bp-toklist-title">
+    <h2 class="bp-tokens__h2" id="bp-toklist-title">Tokens</h2>
+    {% if tokens.is_empty() %}
+    <p class="bp-panel__text">No tokens yet.</p>
+    {% else %}
+    <div class="bp-toklist__scroll">
+      <table class="bp-toklist__table">
+        <thead>
+          <tr>
+            <th scope="col">Label</th>
+            <th scope="col">Prefix</th>
+            <th scope="col">Scope</th>
+            <th scope="col">Plans</th>
+            <th scope="col">Last used</th>
+            <th scope="col">Created</th>
+            <th scope="col"><span class="bp-tokens__sr">Revoke</span></th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for t in tokens %}
+          <tr{% if !t.live %} class="is-revoked"{% endif %}>
+            <th scope="row" class="bp-toklist__label">{{ t.label }}</th>
+            <td>{{ t.prefix }}…</td>
+            <td{% if t.is_write %} class="bp-toklist__write"{% endif %}>{{ t.scope }}</td>
+            <td{% if t.plan_gone %} class="bp-toklist__gone"{% endif %}>{{ t.plans }}</td>
+            <td class="bp-toklist__when">{{ t.used }}</td>
+            <td class="bp-toklist__when">{{ t.created }}</td>
+            <td>
+              {% if t.live %}
+              <form method="post" action="/blueprints/tokens/{{ t.id }}/revoke"
+                    hx-confirm="Revoke {{ t.label }}? Whatever uses it stops working on its next request.">
+                <button type="submit" class="hm-btn hm-btn--sm hm-btn--danger" aria-label="Revoke {{ t.label }}">Revoke</button>
+              </form>
+              {% else %}
+              <span class="bp-toklist__when">revoked</span>
+              {% endif %}
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% endif %}
+    <p class="bp-form__hint">The prefix is the only part kept in readable form, so you can tell tokens apart. Revoking takes effect on the next request. Times are UTC.</p>
+  </section>
+</div>
+{% endblock %}
+
+{% block bp_scripts %}
+<script src="/static/blueprint-tokens.js?v={{ crate::assets::asset_version() }}" defer></script>
+{% endblock %}

@@ -54,6 +54,11 @@
     // goes out as If-Match on every save.
     var rev = Number(rootEl.dataset.rev) || 0;
     var saveUrl = rootEl.dataset.save || '', outlineUrl = rootEl.dataset.outline || '';
+    var historyUrl = rootEl.dataset.history || '';
+    // Where this tab asks whether the plan changed elsewhere. Only an editing
+    // tab asks: the demo and a read-only view have nothing to protect.
+    var revUrl = editable ? (rootEl.dataset.revUrl || '') : '';
+    var polling = false, pollTimer = 0;
     var saveEl = rootEl.querySelector('#bp-save'), saveTextEl = rootEl.querySelector('#bp-save-text');
     var emptyEl = rootEl.querySelector('#bp-empty');
     var dirty = false, inFlight = false, saveTimer = 0, failures = 0, paused = false;
@@ -210,7 +215,7 @@
     // ── Edits ────────────────────────────────────────────────────────────────
     function wireSentence(pair) {
       var w = M.checkGraph(doc, G).filter(function (c) { return c.a === pair[0] && c.b === pair[1]; })[0];
-      return 'Wired ' + pair[0] + ' to ' + pair[1] + ', type ' + w.ft + (w.mismatch ? '. Type mismatch: ' + w.tt + '.' : '.');
+      return 'Wired ' + pair[0] + ' to ' + pair[1] + ', type ' + M.shownLabel(w.ft) + (w.mismatch ? '. Type mismatch: ' + M.shownLabel(w.tt) + '.' : '.');
     }
 
     function tryConnect(p, q) {
@@ -664,7 +669,8 @@
     // the strength of a request merely having left.
     var gone = false;        // destroyed: answers no longer touch the page
     var waiters = [];        // settle() callers, resolved when nothing is pending
-    var outlineSeq = 0;      // only the newest outline fetch may land
+    var fragSeq = {};        // per fragment: only the newest fetch may land
+    var reverting = false;   // a revert is settling or in the air
 
     function setSave(state, text) {
       if (!saveEl || gone) return;
@@ -733,14 +739,14 @@
           // navigation must not write onto the next page's rail.
           var railRev = rootEl.querySelector('.bp-rail__plan[aria-current="page"] .bp-rail__rev');
           if (railRev && !gone) railRev.textContent = 'rev ' + rev;
-          if (!gone) refreshOutline();
+          if (!gone) { refreshOutline(); refreshHistory(); }
           if (dirty) { save(keepalive); return; }
           setSave('saved', 'saved · rev ' + rev);
           wake(false);
           return;
         }
         dirty = true;
-        if (res.status === 412) { pause(j && j.rev); wake(true); return; }
+        if (res.status === 412) { pause(j && j.rev, j && j.by, 'refused'); wake(true); return; }
         if (res.status === 400 || res.status === 413) {
           setSave('failed', 'not saved: ' + ((j && j.errors && j.errors[0]) || 'the server refused the plan'));
           wake(true);
@@ -784,46 +790,234 @@
       if (a && a !== viewport && rootEl.contains(a) && (a.tagName === 'INPUT' || a.tagName === 'TEXTAREA')) a.blur();
     }
 
-    // A 412: someone (the AI, another tab) saved first. This tab stops editing
-    // and saving; the banner's one action is Reload.
-    function pause(current) {
+    // Someone (the AI, another tab) saved this plan first. This tab stops
+    // editing and saving; the banner's one action is Reload. `how` is what it
+    // cost this tab:
+    //   'refused'  its save came back 412
+    //   'lost'     the poll found a newer rev while edits were still unsent
+    //   'clean'    the poll found a newer rev and nothing here was unsaved
+    //   'unknown'  a revert's answer and the check after it were both lost
+    // `by` names who saved it, when the server says (the history, slice S6).
+    function pause(current, by, how) {
       paused = true;
       editable = false;
       clearTimeout(saveTimer);
+      clearInterval(pollTimer);
       if (gone) return;
       if (pop) pop.close(true);
-      setSave('failed', 'not saved · editing paused');
+      var clean = how === 'clean';
+      setSave(clean ? 'pending' : 'failed', clean ? 'out of date · editing paused'
+        : how === 'unknown' ? 'not known · editing paused' : 'not saved · editing paused');
       var banner = rootEl.querySelector('#bp-banner');
       if (banner) {
         var detail = rootEl.querySelector('#bp-banner-detail');
-        if (detail && current) {
-          detail.textContent = 'Rev ' + current + ' was saved somewhere else, after this tab loaded rev ' + rev
-            + '. Your last change was refused, so this tab has stopped saving. Reloading discards what it had not saved.';
+        if (detail && how === 'unknown') {
+          detail.textContent = 'This tab could not tell whether its revert was saved, so it has stopped editing. '
+            + 'Reload to see the plan as it stands.';
+        } else if (detail && current) {
+          var cost = clean ? 'This tab had nothing unsaved, so nothing is lost. Reload to see the new version.'
+            : how === 'lost' ? 'This tab has changes it can no longer save, so it has stopped saving. Reloading discards them.'
+              : 'Your last change was refused, so this tab has stopped saving. Reloading discards what it had not saved.';
+          detail.textContent = 'Rev ' + current + ' was saved ' + (by ? 'by ' + by : 'somewhere else')
+            + ', after this tab loaded rev ' + rev + '. ' + cost;
         }
         banner.hidden = false;
       }
       viewport.classList.add('is-paused');
       if (insp) insp.refresh();
-      announce('This plan changed elsewhere. Editing is paused; reload to continue.');
+      announce(clean ? 'This plan changed elsewhere. Nothing here was unsaved; reload to see it.'
+        : 'This plan changed elsewhere. Editing is paused; reload to continue.');
     }
 
-    // The outline beside the canvas is the server's rendering, so it is
-    // fetched again after each save rather than drawn a second time here.
-    // Saves back to back fetch it twice; only the newer answer lands.
-    function refreshOutline() {
-      if (!outlineUrl || !rootEl.querySelector('#bp-outline')) return;
-      var mine = ++outlineSeq;
-      fetch(outlineUrl, { credentials: 'same-origin' }).then(function (res) {
+    // ── Noticing a change made elsewhere ─────────────────────────────────────
+    // An AI's write reaches this tab only if the tab asks. It asks when it
+    // gets focus, when it becomes visible, and every 15 s while it is visible
+    // (the callers are at the bottom of this file and the timer below).
+    //
+    // The rules are M.mayPoll and M.pollVerdict. In short: never ask while a
+    // save of this tab's own is in the air, and throw away an answer if one
+    // left or landed while the question was out, because the "newer" rev may
+    // then be this tab's own. Without that the owner would get the banner for
+    // their own edit.
+    function pollState() {
+      return {
+        visible: document.visibilityState === 'visible',
+        attached: rootEl.isConnected,
+        gone: gone, paused: paused, inFlight: inFlight, polling: polling, dirty: dirty, rev: rev,
+      };
+    }
+
+    function poll() {
+      // Left behind on a page htmx restored from its history (Back), which
+      // fires no beforeSwap: stop for good.
+      if (!rootEl.isConnected) { clearInterval(pollTimer); return; }
+      if (!revUrl || !M.mayPoll(pollState())) return;
+      polling = true;
+      var askedAt = rev;
+      fetch(revUrl, { credentials: 'same-origin', cache: 'no-store' }).then(function (res) {
+        // Signed out, or the plan is gone: nothing a banner could put right.
+        // The next save says so in the save indicator.
+        return res.ok && !res.redirected ? res.json() : null;
+      }).then(function (j) {
+        polling = false;
+        if (!j) return;
+        var verdict = M.pollVerdict(pollState(), askedAt, j.rev);
+        if (!verdict) return;
+        // A field still being typed in is not an edit yet, so the verdict
+        // above could say "nothing is lost" while the refresh below wiped
+        // it. Commit it first (this tab is pausing anyway) and decide again:
+        // the text is then in this tab's copy, on screen to be copied out.
+        commitFocused();
+        verdict = M.pollVerdict(pollState(), askedAt, j.rev) || verdict;
+        pause(j.rev, j.by, verdict);
+      }).catch(function () { polling = false; });
+    }
+    if (revUrl) pollTimer = setInterval(poll, 15000);
+
+    // The outline and the history beside the canvas are the server's
+    // rendering, so each is fetched again after a save rather than drawn a
+    // second time here. Saves back to back fetch them twice; only the newer
+    // answer lands. `id` is the element the fragment replaces.
+    function refreshFragment(url, id) {
+      if (!url || !rootEl.querySelector('#' + id)) return;
+      var mine = fragSeq[id] = (fragSeq[id] || 0) + 1;
+      fetch(url, { credentials: 'same-origin' }).then(function (res) {
         return res.ok ? res.text() : null;
       }).then(function (html) {
-        var now = rootEl.querySelector('#bp-outline');
-        if (!html || !now || gone || mine !== outlineSeq) return;
+        var now = rootEl.querySelector('#' + id);
+        if (!html || !now || gone || mine !== fragSeq[id]) return;
         var t = document.createElement('template');
         t.innerHTML = html.trim();
-        var fresh = t.content.querySelector('#bp-outline');
+        var fresh = t.content.querySelector('#' + id);
         if (fresh) now.replaceWith(fresh);
       }).catch(function () {});
     }
+    function refreshOutline() { refreshFragment(outlineUrl, 'bp-outline'); }
+    function refreshHistory() { refreshFragment(historyUrl, 'bp-history'); }
+
+    // ── Reverting to an earlier revision ─────────────────────────────────────
+    // A revert is a save like any other: it sends If-Match with this tab's
+    // rev and lands as a new rev. So it obeys the one-in-flight rule too. It
+    // first waits for this tab's own edits to be saved, then holds `inFlight`
+    // for as long as its request is out, which keeps both the autosave and
+    // the poll away: a poll that asked mid-revert would see the revert's own
+    // rev as "changed elsewhere". When it lands the page reloads onto the
+    // restored plan.
+    function historyMsg(text) {
+      var m = rootEl.querySelector('#bp-history-msg');
+      if (m) m.textContent = text;
+    }
+
+    function revert(url, toRev) {
+      if (!url || reverting || paused || gone) return;
+      reverting = true;
+      historyMsg('');
+      settle(4000).then(function () {
+        if (gone || paused) { reverting = false; return; }
+        if (dirty || inFlight) {
+          reverting = false;
+          historyMsg('This tab has changes it could not save yet, so nothing was reverted. Try again once it says saved.');
+          return;
+        }
+        inFlight = true;
+        editable = false;
+        setSave('pending', 'reverting to rev ' + toRev + '…');
+        fetch(url, {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'If-Match': '"' + rev + '"' },
+        }).then(function (res) {
+          return res.json().catch(function () { return null; }).then(function (j) { return { res: res, j: j }; });
+        }).then(function (r) {
+          var res = r.res, j = r.j;
+          if (res.ok && j && typeof j.rev === 'number') { landed(); return; }
+          if (res.status === 412) { ended(); pause(j && j.rev, j && j.by, 'clean'); return; }
+          if (res.status === 404) {
+            // The row moved on (a run of browser saves carried it to a newer
+            // rev) or the plan is gone. Show what there is now.
+            ended();
+            setSave('saved', 'saved · rev ' + rev);
+            refreshHistory();
+            historyMsg('That revision is no longer in the history. The list has been refreshed.');
+            return;
+          }
+          // Any other answer (a 5xx, a proxy's error page) does not say
+          // whether the revert was written.
+          checkLanded();
+        }).catch(checkLanded);
+      });
+
+      // The revert is in: the page reloads onto the restored plan. Still
+      // "in flight" until then, so nothing saves or polls in between; not
+      // unsaved, though, so the page leaves without asking. A navigation
+      // the owner started meanwhile goes instead of the reload.
+      function release() {
+        var w = waiters;
+        waiters = [];
+        w.forEach(function (f) { f(); });
+      }
+
+      function landed() {
+        paused = true;
+        // Left already (Back): nothing to reload, but a request waiting on
+        // this revert (a delete's question, say) goes now, not at settle's
+        // 4 s timeout.
+        if (gone) { release(); return; }
+        if (waiters.length) {
+          release();
+          // If that navigation does not replace this page (an error answer,
+          // no network), nothing would: reload onto the restored plan then.
+          var after = function () {
+            document.removeEventListener('htmx:afterRequest', after);
+            document.removeEventListener('htmx:sendError', after);
+            if (!gone) location.reload();
+          };
+          document.addEventListener('htmx:afterRequest', after);
+          document.addEventListener('htmx:sendError', after);
+          return;
+        }
+        location.reload();
+      }
+
+      // The revert is over and nothing was written: editing resumes, and a
+      // navigation waiting on it goes.
+      function ended() {
+        inFlight = false;
+        reverting = false;
+        editable = true;
+        wake(true);
+      }
+
+      // No readable answer: the revert may have been written and its answer
+      // lost. Ask the plan's rev, still holding `inFlight`, before saying
+      // anything: moved on means it landed.
+      function checkLanded() {
+        if (!revUrl) { ended(); notThrough(); return; }
+        fetch(revUrl, { credentials: 'same-origin', cache: 'no-store' }).then(function (res) {
+          return res.ok && !res.redirected ? res.json() : null;
+        }).then(function (j) {
+          if (!j || typeof j.rev !== 'number') throw new Error('no rev');
+          if (j.rev > rev) { landed(); return; }
+          ended();
+          notThrough();
+        }).catch(function () {
+          // Neither answer came: this tab cannot tell what the plan holds.
+          ended();
+          pause(null, null, 'unknown');
+          historyMsg('Could not tell whether the revert went through. Reload to see the plan as it stands.');
+        });
+      }
+
+      function notThrough() {
+        setSave('saved', 'saved · rev ' + rev);
+        historyMsg('The revert did not go through. Nothing changed; try again.');
+      }
+    }
+    // Delegated: the history list is replaced after every save.
+    rootEl.addEventListener('click', function (e) {
+      var b = e.target.closest ? e.target.closest('[data-bp-revert]') : null;
+      if (b && rootEl.contains(b)) revert(b.dataset.bpRevert, b.dataset.bpRevertRev);
+    });
 
     // The page is going away (closing, reloading, a link htmx does not
     // boost): send what is not saved through the normal path, as keepalive.
@@ -921,12 +1115,16 @@
       // replaced, and everything bound to it goes with it. An edit not saved
       // yet is sent on its way first.
       destroy: function () {
+        if (gone) return;
         if (frame) cancelAnimationFrame(frame);
         drag = null;
         flush();
         gone = true;
         clearTimeout(saveTimer);
+        clearInterval(pollTimer);
       },
+      attached: function () { return rootEl.isConnected; },
+      poll: poll,
       unsaved: unsaved,
       settle: settle,
       flush: flush,
@@ -939,6 +1137,9 @@
     // The editor needs its inspector too; the read-only pages do not wait for it.
     if (rootEl.dataset.mode === 'edit' && !BP.inspector) return;
     rootEl.dataset.booted = '1';
+    // An app whose page left without a beforeSwap (a history restore) is
+    // still running: take it down before the new one starts.
+    if (BP.app) BP.app.destroy();
     BP.app = start(rootEl, BP.model, BP.view);
   }
 
@@ -955,7 +1156,10 @@
       var app = BP.app;
       if (!app || !app.unsaved() || !e.detail || !e.detail.issueRequest) return;
       e.preventDefault();
-      app.settle(4000).then(function () { e.detail.issueRequest(true); });
+      // `false`, not `true`: htmx then skips this hook but still asks the
+      // element's own hx-confirm question ("Delete the plan …?"). `true`
+      // would skip that question too.
+      app.settle(4000).then(function () { e.detail.issueRequest(false); });
     });
     // Only a swap that will really happen takes the canvas down: htmx fires
     // beforeSwap for a 404 or a 502 too, and then leaves the page as it was.
@@ -964,6 +1168,26 @@
       BP.app.destroy();
       BP.app = null;
     });
+    // Back and Forward answered from htmx's history cache swap the body
+    // without a beforeSwap: take down an app whose canvas went with it, then
+    // boot whatever page came back.
+    // A save it sent may still be out: the app stays where the navigation
+    // hook above finds it until that save is answered, so going straight
+    // back into the same plan waits for the edit instead of rendering the
+    // plan from before it.
+    document.addEventListener('htmx:historyRestore', function () {
+      var old = BP.app;
+      if (old && !old.attached()) {
+        old.destroy();
+        if (!old.unsaved()) BP.app = null;
+        else old.settle(4000).then(function () { if (BP.app === old) BP.app = null; });
+      }
+      if (BP.tryBoot) BP.tryBoot();
+    });
+    // The tab is looked at again: ask whether the plan changed meanwhile.
+    // poll() itself refuses when the tab is hidden or a save is in the air.
+    window.addEventListener('focus', function () { if (BP.app) BP.app.poll(); });
+    document.addEventListener('visibilitychange', function () { if (BP.app) BP.app.poll(); });
     // A full navigation (the address bar, a reload, a link htmx does not
     // boost): send what is not saved, and ask first while it is unanswered.
     window.addEventListener('pagehide', function () { if (BP.app) BP.app.flush(); });

@@ -1,9 +1,12 @@
+use crate::blueprint_doc::{self, Summary};
 use crate::models::{
-    AuthChallengeState, BlueprintNameOutcome, BlueprintPlan, BlueprintPlanSummary,
-    BlueprintProject, BlueprintSaveOutcome, Collection, CollectionWithCount, CreateCollectionError,
-    DrawingTaskWithImage, FoodItem, MealEntryWithFood, NewSortingAction, PasskeyCredential, Post,
-    PostCounts, PostFilter, Session, SortingAction, SortingSession, SortingSessionSummary,
-    TagWithCount, Targets, TaskImage, UserId, Viewer, Visibility,
+    AuthChallengeState, BlueprintAuthor, BlueprintNameOutcome, BlueprintNamedPlan, BlueprintPlan,
+    BlueprintPlanSummary, BlueprintProject, BlueprintReachedPlan, BlueprintRevision,
+    BlueprintSaveOutcome, BlueprintTokenAuth, BlueprintTokenRow, Collection, CollectionWithCount,
+    CreateCollectionError, DrawingTaskWithImage, FoodItem, MealEntryWithFood, NewSortingAction,
+    PasskeyCredential, PlanReach, Post, PostCounts, PostFilter, Session, SortingAction,
+    SortingSession, SortingSessionSummary, TagWithCount, Targets, TaskImage, TokenScope, UserId,
+    Viewer, Visibility,
 };
 use sqlx::{
     sqlite::{SqliteConnectOptions, SqlitePoolOptions},
@@ -214,6 +217,22 @@ pub async fn run_migrations(pool: &DbPool) {
         .execute(pool)
         .await
         .expect("failed to run blueprints migration");
+
+    // Migration 026: the tokens an AI reads and edits plans with. One more
+    // CREATE ... IF NOT EXISTS table.
+    sqlx::query(include_str!("../migrations/026_blueprint_tokens.sql"))
+        .execute(pool)
+        .await
+        .expect("failed to run blueprint tokens migration");
+
+    // Migration 027: a plan's revisions, plus the backfill of each existing
+    // plan's current state as its first one. The table is CREATE ... IF NOT
+    // EXISTS and the backfill inserts only for a plan with no revision at its
+    // current rev, so a second boot changes nothing.
+    sqlx::query(include_str!("../migrations/027_blueprint_revisions.sql"))
+        .execute(pool)
+        .await
+        .expect("failed to run blueprint revisions migration");
 }
 
 /// Whether `table` currently has a column named `column`.
@@ -647,12 +666,25 @@ pub async fn delete_collection(pool: &DbPool, id: i64) -> bool {
     }
 }
 
+/// A transaction that takes SQLite's write lock as it opens, for a function
+/// that reads and then writes. A plain (deferred) transaction reads under a
+/// shared lock and then asks for the write lock; if another connection holds
+/// it then, SQLite fails the upgrade at once with "database is locked", the
+/// busy timeout notwithstanding. `BEGIN IMMEDIATE` waits for the lock (up to
+/// the busy timeout) instead, so a read-then-write never fails because
+/// something else, an AI saving a plan say, was writing at that moment.
+async fn begin_immediate(
+    pool: &DbPool,
+) -> Result<sqlx::Transaction<'static, sqlx::Sqlite>, sqlx::Error> {
+    pool.begin_with("BEGIN IMMEDIATE").await
+}
+
 /// Replaces a post's tag set wholesale. Callers pass already-normalized tags
 /// (`normalize_tags` is applied once, at the form/PATCH edge) — this function
 /// does not re-normalize. `false` if the post does not exist; the `tags`
 /// table gains no new row in that case.
 pub async fn set_post_tags(pool: &DbPool, post_id: i64, tags: &[String]) -> bool {
-    let mut tx = match pool.begin().await {
+    let mut tx = match begin_immediate(pool).await {
         Ok(tx) => tx,
         Err(_) => return false,
     };
@@ -847,7 +879,7 @@ pub struct PostUrls {
 }
 
 pub async fn delete_post_and_get_urls(pool: &DbPool, id: i64) -> Option<PostUrls> {
-    let mut tx = pool.begin().await.ok()?;
+    let mut tx = begin_immediate(pool).await.ok()?;
 
     let row = sqlx::query!(
         "SELECT image_url, webp_url, avif_url FROM posts WHERE id = ?",
@@ -1172,7 +1204,7 @@ pub async fn save_challenge(pool: &DbPool, id: &str, state_json: &str, expires_a
 }
 
 pub async fn take_challenge(pool: &DbPool, id: &str) -> Option<AuthChallengeState> {
-    let mut tx = pool.begin().await.ok()?;
+    let mut tx = begin_immediate(pool).await.ok()?;
 
     let row = sqlx::query_as!(AuthChallengeState,
         r#"SELECT id as "id!", state_json as "state_json!" FROM auth_challenge_state WHERE id = ? AND expires_at > datetime('now')"#,
@@ -1319,7 +1351,7 @@ pub async fn insert_food_item(
 /// over of the single-user behaviour, and the one place where members can
 /// affect each other's experience. Restricting it is a pack 4 question.
 pub async fn delete_food_item(pool: &DbPool, id: i64) -> Option<String> {
-    let mut tx = pool.begin().await.ok()?;
+    let mut tx = begin_immediate(pool).await.ok()?;
 
     let row = sqlx::query!("SELECT image_url FROM food_items WHERE id = ?", id)
         .fetch_optional(&mut *tx)
@@ -1834,7 +1866,7 @@ pub async fn create_recipe_from_slot(
     user: UserId,
 ) -> Option<i64> {
     let uid = user.get();
-    let mut tx = pool.begin().await.ok()?;
+    let mut tx = begin_immediate(pool).await.ok()?;
     let rows = sqlx::query!(
         "SELECT food_item_id, grams FROM meal_entries WHERE date = ? AND slot = ? AND user_id = ?",
         date,
@@ -2193,7 +2225,7 @@ pub async fn get_task_images(pool: &DbPool) -> Vec<TaskImage> {
 /// (Tasks are deleted explicitly rather than via ON DELETE CASCADE so the
 /// behavior doesn't depend on the connection's foreign_keys pragma.)
 pub async fn delete_task_image(pool: &DbPool, id: i64) -> Option<String> {
-    let mut tx = pool.begin().await.ok()?;
+    let mut tx = begin_immediate(pool).await.ok()?;
 
     let row = sqlx::query!("SELECT image_url FROM task_images WHERE id = ?", id)
         .fetch_optional(&mut *tx)
@@ -2779,9 +2811,10 @@ pub async fn rename_blueprint_project(
     }
 }
 
-/// Deletes a project and every plan in it, in one transaction. The plans go
-/// only once the project's own delete has proved it is this user's, so a
-/// guessed id never touches anyone's plans.
+/// Deletes a project, every plan in it and every revision of those plans, in
+/// one transaction. The plans and revisions go only once the project's own
+/// delete has proved it is this user's, so a guessed id never touches
+/// anyone's plans.
 pub async fn delete_blueprint_project(pool: &DbPool, id: i64, user: UserId) -> bool {
     let uid = user.get();
     let Ok(mut tx) = pool.begin().await else {
@@ -2796,13 +2829,21 @@ pub async fn delete_blueprint_project(pool: &DbPool, id: i64, user: UserId) -> b
     .await
     .map(|r| r.rows_affected() > 0)
     .unwrap_or(false);
-    if deleted
-        && sqlx::query!("DELETE FROM blueprint_plans WHERE project_id = ?", id)
+    if deleted {
+        // Revisions first: they are found through the plans about to go.
+        let revisions = sqlx::query!(
+            "DELETE FROM blueprint_revisions
+             WHERE plan_id IN (SELECT id FROM blueprint_plans WHERE project_id = ?)",
+            id
+        )
+        .execute(&mut *tx)
+        .await;
+        let plans = sqlx::query!("DELETE FROM blueprint_plans WHERE project_id = ?", id)
             .execute(&mut *tx)
-            .await
-            .is_err()
-    {
-        return false; // dropping the transaction rolls the project back too
+            .await;
+        if revisions.is_err() || plans.is_err() {
+            return false; // dropping the transaction rolls the project back too
+        }
     }
     tx.commit().await.is_ok() && deleted
 }
@@ -2815,8 +2856,24 @@ pub async fn get_blueprint_plan(
     plan_id: i64,
     user: UserId,
 ) -> Option<BlueprintPlan> {
+    try_get_blueprint_plan(pool, project_id, plan_id, user)
+        .await
+        .unwrap_or_else(|e| {
+            tracing::error!("get_blueprint_plan: {e}");
+            None
+        })
+}
+
+/// [`get_blueprint_plan`], with a database error kept apart from "no such
+/// plan", for the routes that answer the two differently (`503` and `404`).
+pub async fn try_get_blueprint_plan(
+    pool: &DbPool,
+    project_id: i64,
+    plan_id: i64,
+    user: UserId,
+) -> Result<Option<BlueprintPlan>, sqlx::Error> {
     let uid = user.get();
-    sqlx::query!(
+    Ok(sqlx::query!(
         r#"SELECT pl.name as "name!", pl.payload as "payload!", pl.rev as "rev!"
            FROM blueprint_plans pl
            JOIN blueprint_projects p ON p.id = pl.project_id
@@ -2826,18 +2883,17 @@ pub async fn get_blueprint_plan(
         uid
     )
     .fetch_optional(pool)
-    .await
-    .ok()
-    .flatten()
+    .await?
     .map(|r| BlueprintPlan {
         name: r.name,
         payload: r.payload,
         rev: r.rev,
-    })
+    }))
 }
 
-/// Creates a plan in one of this user's projects, at rev 1. `Missing` if the
-/// project is not theirs: the ownership check is part of the INSERT.
+/// Creates a plan in one of this user's projects, at rev 1, with its first
+/// revision in the same transaction. `Missing` if the project is not theirs:
+/// the ownership check is part of the INSERT.
 pub async fn create_blueprint_plan(
     pool: &DbPool,
     project_id: i64,
@@ -2846,7 +2902,18 @@ pub async fn create_blueprint_plan(
     payload: &str,
 ) -> BlueprintNameOutcome {
     let uid = user.get();
-    match sqlx::query!(
+    let failed = |e: sqlx::Error| {
+        if is_unique_violation(&e) {
+            return BlueprintNameOutcome::Taken;
+        }
+        tracing::error!("create_blueprint_plan: {e}");
+        BlueprintNameOutcome::Missing
+    };
+    let mut tx = match pool.begin().await {
+        Ok(tx) => tx,
+        Err(e) => return failed(e),
+    };
+    let created = sqlx::query!(
         r#"INSERT INTO blueprint_plans (project_id, name, payload)
            SELECT ?, ?, ?
            WHERE EXISTS (SELECT 1 FROM blueprint_projects WHERE id = ? AND user_id = ?)
@@ -2857,16 +2924,21 @@ pub async fn create_blueprint_plan(
         project_id,
         uid
     )
-    .fetch_optional(pool)
-    .await
+    .fetch_optional(&mut *tx)
+    .await;
+    let id = match created {
+        Ok(Some(r)) => r.id,
+        Ok(None) => return BlueprintNameOutcome::Missing,
+        Err(e) => return failed(e),
+    };
+    if let Err(e) =
+        write_blueprint_revision(&mut tx, id, 1, payload, &BlueprintAuthor::Browser).await
     {
-        Ok(Some(r)) => BlueprintNameOutcome::Done(r.id),
-        Ok(None) => BlueprintNameOutcome::Missing,
-        Err(e) if is_unique_violation(&e) => BlueprintNameOutcome::Taken,
-        Err(e) => {
-            tracing::error!("create_blueprint_plan: {e}");
-            BlueprintNameOutcome::Missing
-        }
+        return failed(e); // dropping the transaction takes the plan back too
+    }
+    match tx.commit().await {
+        Ok(()) => BlueprintNameOutcome::Done(id),
+        Err(e) => failed(e),
     }
 }
 
@@ -2902,6 +2974,8 @@ pub async fn rename_blueprint_plan(
     }
 }
 
+/// Deletes a plan and its revisions in one transaction. The revisions go
+/// only once the plan's own delete has proved it is this user's.
 pub async fn delete_blueprint_plan(
     pool: &DbPool,
     project_id: i64,
@@ -2909,7 +2983,10 @@ pub async fn delete_blueprint_plan(
     user: UserId,
 ) -> bool {
     let uid = user.get();
-    sqlx::query!(
+    let Ok(mut tx) = pool.begin().await else {
+        return false;
+    };
+    let deleted = sqlx::query!(
         "DELETE FROM blueprint_plans
          WHERE id = ? AND project_id = ?
            AND project_id IN (SELECT id FROM blueprint_projects WHERE user_id = ?)",
@@ -2917,18 +2994,34 @@ pub async fn delete_blueprint_plan(
         project_id,
         uid
     )
-    .execute(pool)
+    .execute(&mut *tx)
     .await
     .map(|r| r.rows_affected() > 0)
-    .unwrap_or(false)
+    .unwrap_or(false);
+    if deleted
+        && sqlx::query!("DELETE FROM blueprint_revisions WHERE plan_id = ?", plan_id)
+            .execute(&mut *tx)
+            .await
+            .is_err()
+    {
+        return false; // dropping the transaction rolls the plan back too
+    }
+    tx.commit().await.is_ok() && deleted
 }
 
-/// Saves a plan's document if, and only if, it is still at `if_rev`.
+/// Saves a plan's document if, and only if, it is still at `if_rev`, and
+/// records the save as a revision by `author`.
 ///
 /// One compare-and-set UPDATE: the rev check, the ownership check and the
 /// write are a single statement, so two saves that both started from rev 14
 /// cannot both land. The loser changes nothing and learns the rev that beat
 /// it. Never read-then-write here; that is last-write-wins with extra steps.
+///
+/// The revision is written in the same transaction, after the UPDATE has
+/// landed. The UPDATE is the transaction's first statement, so it is what
+/// takes the write lock: nobody else writes this plan between it and the
+/// revision. A save that lands has exactly one revision at its rev; a stale
+/// save, or one whose revision cannot be written, leaves nothing behind.
 pub async fn save_blueprint_plan(
     pool: &DbPool,
     project_id: i64,
@@ -2936,8 +3029,17 @@ pub async fn save_blueprint_plan(
     user: UserId,
     payload: &str,
     if_rev: i64,
+    author: &BlueprintAuthor,
 ) -> BlueprintSaveOutcome {
     let uid = user.get();
+    let failed = |e: sqlx::Error| {
+        tracing::error!("save_blueprint_plan: {e}");
+        BlueprintSaveOutcome::Failed
+    };
+    let mut tx = match pool.begin().await {
+        Ok(tx) => tx,
+        Err(e) => return failed(e),
+    };
     let saved = sqlx::query!(
         r#"UPDATE blueprint_plans
            SET payload = ?, rev = rev + 1, updated_at = datetime('now')
@@ -2950,19 +3052,566 @@ pub async fn save_blueprint_plan(
         if_rev,
         uid
     )
-    .fetch_optional(pool)
+    .fetch_optional(&mut *tx)
     .await;
     match saved {
-        Ok(Some(r)) => BlueprintSaveOutcome::Saved(r.rev),
-        Ok(None) => match get_blueprint_plan(pool, project_id, plan_id, user).await {
-            Some(plan) => BlueprintSaveOutcome::Stale(plan.rev),
-            None => BlueprintSaveOutcome::Missing,
-        },
-        Err(e) => {
-            tracing::error!("save_blueprint_plan: {e}");
-            BlueprintSaveOutcome::Missing
+        Ok(Some(r)) => {
+            if let Err(e) = write_blueprint_revision(&mut tx, plan_id, r.rev, payload, author).await
+            {
+                return failed(e); // dropping the transaction undoes the save
+            }
+            match tx.commit().await {
+                Ok(()) => BlueprintSaveOutcome::Saved(r.rev),
+                Err(e) => failed(e),
+            }
+        }
+        Ok(None) => {
+            // Nothing was written. Let go of the transaction before reading
+            // the rev that beat this save.
+            drop(tx);
+            match try_get_blueprint_plan(pool, project_id, plan_id, user).await {
+                Ok(Some(plan)) => BlueprintSaveOutcome::Stale(plan.rev),
+                Ok(None) => BlueprintSaveOutcome::Missing,
+                Err(e) => failed(e),
+            }
+        }
+        Err(e) => failed(e),
+    }
+}
+
+// ── Blueprints: revisions (migration 027) ──────────────────────────────────
+//
+// Every accepted write of a plan is kept: who wrote it, the document as it
+// then stood, and its counts. The only writer of this table is
+// `write_blueprint_revision`, and it is only ever called inside the
+// transaction of the write it records.
+
+/// How long a run of browser saves may pause and still be one revision. An
+/// SQLite `datetime()` modifier, compared against the row's last save.
+const BLUEPRINT_RUN_GAP: &str = "-10 minutes";
+
+/// The counts the History tab shows, or `None` for a payload that is not a
+/// readable plan. The routes validate before they save, so `None` is a row
+/// written some other way; it is stored as NULL and counted again on read.
+fn blueprint_counts(payload: &str) -> Option<Summary> {
+    blueprint_doc::parse(payload)
+        .ok()
+        .map(|doc| blueprint_doc::summarize(&doc))
+}
+
+/// Records one landed write as a revision. Must run inside the transaction
+/// that wrote `payload` to the plan at `rev`.
+///
+/// A browser save moves the plan's newest revision forward instead of adding
+/// a row, if that revision is also the browser's and was last saved within
+/// [`BLUEPRINT_RUN_GAP`]: the editor autosaves after every edit, and a row
+/// per autosave would be hundreds a session. An AI write and a revert always
+/// insert, and because the run only ever continues the NEWEST row, either of
+/// them ends the browser's run as well.
+async fn write_blueprint_revision(
+    tx: &mut sqlx::SqliteConnection,
+    plan_id: i64,
+    rev: i64,
+    payload: &str,
+    author: &BlueprintAuthor,
+) -> Result<(), sqlx::Error> {
+    let counts = blueprint_counts(payload);
+    let nodes = counts.map(|c| c.nodes as i64);
+    let wires = counts.map(|c| c.wires as i64);
+    let dangling = counts.map(|c| c.dangling as i64);
+    let mismatches = counts.map(|c| c.mismatch as i64);
+
+    if *author == BlueprintAuthor::Browser {
+        let continued = sqlx::query!(
+            "UPDATE blueprint_revisions
+             SET rev = ?, payload = ?, nodes = ?, wires = ?, dangling = ?, mismatches = ?,
+                 updated_at = datetime('now')
+             WHERE plan_id = ? AND author = 'browser'
+               AND updated_at >= datetime('now', ?)
+               AND rev = (SELECT MAX(rev) FROM blueprint_revisions WHERE plan_id = ?)",
+            rev,
+            payload,
+            nodes,
+            wires,
+            dangling,
+            mismatches,
+            plan_id,
+            BLUEPRINT_RUN_GAP,
+            plan_id
+        )
+        .execute(&mut *tx)
+        .await?;
+        if continued.rows_affected() > 0 {
+            return Ok(());
         }
     }
+
+    let kind = author.kind();
+    let (token_id, token_label, reverted_rev) = match author {
+        BlueprintAuthor::Browser => (None, None, None),
+        BlueprintAuthor::Token { id, label } => (Some(*id), Some(label.as_str()), None),
+        BlueprintAuthor::Revert { of_rev } => (None, None, Some(*of_rev)),
+    };
+    sqlx::query!(
+        "INSERT INTO blueprint_revisions
+            (plan_id, rev, payload, author, token_id, token_label, reverted_rev,
+             nodes, wires, dangling, mismatches)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        plan_id,
+        rev,
+        payload,
+        kind,
+        token_id,
+        token_label,
+        reverted_rev,
+        nodes,
+        wires,
+        dangling,
+        mismatches
+    )
+    .execute(&mut *tx)
+    .await?;
+    Ok(())
+}
+
+/// A plan's history, newest first, without the payloads. Empty for a plan
+/// that is not in this project or not this user's.
+///
+/// A row whose counts are NULL was written by plain SQL (migration 027's
+/// backfill, the seed script). Its payload is read here, for that row only,
+/// and counted.
+pub async fn list_blueprint_revisions(
+    pool: &DbPool,
+    project_id: i64,
+    plan_id: i64,
+    user: UserId,
+) -> Vec<BlueprintRevision> {
+    let uid = user.get();
+    sqlx::query!(
+        r#"SELECT r.rev as "rev!", r.author as "author!", r.token_id, r.token_label,
+                  r.reverted_rev, r.nodes, r.wires, r.dangling, r.mismatches,
+                  CASE WHEN r.nodes IS NULL THEN r.payload END as "uncounted: String",
+                  r.created_at as "created_at!", r.updated_at as "updated_at!"
+           FROM blueprint_revisions r
+           JOIN blueprint_plans pl ON pl.id = r.plan_id
+           JOIN blueprint_projects p ON p.id = pl.project_id
+           WHERE r.plan_id = ? AND pl.project_id = ? AND p.user_id = ?
+           ORDER BY r.rev DESC"#,
+        plan_id,
+        project_id,
+        uid
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default()
+    .into_iter()
+    .map(|r| {
+        let summary = match (r.nodes, r.wires, r.dangling, r.mismatches) {
+            (Some(nodes), Some(wires), Some(dangling), Some(mismatches)) => Summary {
+                nodes: nodes as usize,
+                wires: wires as usize,
+                dangling: dangling as usize,
+                mismatch: mismatches as usize,
+            },
+            _ => r
+                .uncounted
+                .as_deref()
+                .and_then(blueprint_counts)
+                .unwrap_or_default(),
+        };
+        BlueprintRevision {
+            rev: r.rev,
+            author: BlueprintAuthor::from_row(&r.author, r.token_id, r.token_label, r.reverted_rev),
+            summary,
+            created_at: r.created_at,
+            updated_at: r.updated_at,
+        }
+    })
+    .collect()
+}
+
+/// The document one revision holds, for a revert. `None` unless the plan is
+/// in this project, the project is this user's, and the plan has a revision
+/// at exactly that rev.
+pub async fn get_blueprint_revision_payload(
+    pool: &DbPool,
+    project_id: i64,
+    plan_id: i64,
+    user: UserId,
+    rev: i64,
+) -> Result<Option<String>, sqlx::Error> {
+    let uid = user.get();
+    sqlx::query_scalar!(
+        r#"SELECT r.payload as "payload!"
+           FROM blueprint_revisions r
+           JOIN blueprint_plans pl ON pl.id = r.plan_id
+           JOIN blueprint_projects p ON p.id = pl.project_id
+           WHERE r.plan_id = ? AND r.rev = ? AND pl.project_id = ? AND p.user_id = ?"#,
+        plan_id,
+        rev,
+        project_id,
+        uid
+    )
+    .fetch_optional(pool)
+    .await
+}
+
+/// Who wrote the plan's newest revision: the `by` of the `/rev` answer and of
+/// a refused save. `None` for a plan that is not this user's.
+pub async fn latest_blueprint_author(
+    pool: &DbPool,
+    project_id: i64,
+    plan_id: i64,
+    user: UserId,
+) -> Option<BlueprintAuthor> {
+    let uid = user.get();
+    sqlx::query!(
+        r#"SELECT r.author as "author!", r.token_id, r.token_label, r.reverted_rev
+           FROM blueprint_revisions r
+           JOIN blueprint_plans pl ON pl.id = r.plan_id
+           JOIN blueprint_projects p ON p.id = pl.project_id
+           WHERE r.plan_id = ? AND pl.project_id = ? AND p.user_id = ?
+           ORDER BY r.rev DESC
+           LIMIT 1"#,
+        plan_id,
+        project_id,
+        uid
+    )
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten()
+    .map(|r| BlueprintAuthor::from_row(&r.author, r.token_id, r.token_label, r.reverted_rev))
+}
+
+// ── Blueprints: AI tokens (migration 026) ──────────────────────────────────
+//
+// A token is stored as its SHA-256 only, and looked up by that hash. The
+// functions here never see the token itself; `crate::blueprint_token` mints
+// and hashes it.
+
+/// Stores a newly minted token. `None` if the token is scoped to a plan that
+/// is not this user's: that check is part of the INSERT, so a hand-made form
+/// cannot scope a token to an id it guessed.
+pub async fn create_blueprint_token(
+    pool: &DbPool,
+    user: UserId,
+    label: &str,
+    prefix: &str,
+    token_hash: &str,
+    scope: TokenScope,
+    reach: PlanReach,
+) -> Result<Option<i64>, sqlx::Error> {
+    let uid = user.get();
+    let scope = scope.as_str();
+    let plan_id = reach.only();
+    // In a transaction committed here, not autocommit: sqlx hands back a
+    // RETURNING row before the statement is reset, and an autocommit insert
+    // commits in that reset, whose error is thrown away. The token is shown
+    // once, so it is shown only for a row known to be stored.
+    let mut tx = pool.begin().await?;
+    let id = sqlx::query_scalar!(
+        r#"INSERT INTO blueprint_tokens (user_id, label, prefix, token_hash, scope, plan_id)
+           SELECT ?, ?, ?, ?, ?, ?
+           WHERE ? IS NULL OR EXISTS (
+               SELECT 1 FROM blueprint_plans pl
+               JOIN blueprint_projects p ON p.id = pl.project_id
+               WHERE pl.id = ? AND p.user_id = ?)
+           RETURNING id as "id!""#,
+        uid,
+        label,
+        prefix,
+        token_hash,
+        scope,
+        plan_id,
+        plan_id,
+        plan_id,
+        uid
+    )
+    .fetch_optional(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(id)
+}
+
+/// This user's tokens for the panel: live ones first, newest first. A token
+/// scoped to one plan carries that plan's names, or none if the plan is gone.
+pub async fn list_blueprint_tokens(pool: &DbPool, user: UserId) -> Vec<BlueprintTokenRow> {
+    let uid = user.get();
+    sqlx::query!(
+        r#"SELECT t.id as "id!", t.label as "label!", t.prefix as "prefix!",
+                  t.scope as "scope!", t.plan_id as "plan_id?",
+                  t.created_at as "created_at!", t.last_used_at as "last_used_at?",
+                  t.revoked_at as "revoked_at?",
+                  p.name as "project_name?", pl.name as "plan_name?"
+           FROM blueprint_tokens t
+           LEFT JOIN blueprint_plans pl ON pl.id = t.plan_id
+           LEFT JOIN blueprint_projects p ON p.id = pl.project_id AND p.user_id = t.user_id
+           WHERE t.user_id = ?
+           ORDER BY (t.revoked_at IS NOT NULL), t.id DESC"#,
+        uid
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default()
+    .into_iter()
+    .map(|r| BlueprintTokenRow {
+        id: r.id,
+        label: r.label,
+        prefix: r.prefix,
+        scope: TokenScope::from_row(&r.scope),
+        plan_id: r.plan_id,
+        plan_name: r
+            .project_name
+            .zip(r.plan_name)
+            .map(|(project, plan)| format!("{project} / {plan}")),
+        created_at: r.created_at,
+        last_used_at: r.last_used_at,
+        revoked_at: r.revoked_at,
+    })
+    .collect()
+}
+
+/// Revokes one of this user's tokens. The row is kept, so the panel can still
+/// name it. `false` only if there is no such token for this user; revoking
+/// twice keeps the first time.
+pub async fn revoke_blueprint_token(
+    pool: &DbPool,
+    id: i64,
+    user: UserId,
+) -> Result<bool, sqlx::Error> {
+    let uid = user.get();
+    sqlx::query!(
+        "UPDATE blueprint_tokens
+         SET revoked_at = COALESCE(revoked_at, datetime('now'))
+         WHERE id = ? AND user_id = ?",
+        id,
+        uid
+    )
+    .execute(pool)
+    .await
+    .map(|r| r.rows_affected() > 0)
+}
+
+/// Looks a live token up by its hash. A read: an AI's request, a read or a
+/// write, never takes SQLite's write lock to be let in.
+///
+/// `Ok(Some)` only for a token that is not revoked **and whose user is still
+/// the owner**: the `is_owner` check is in the same `WHERE`, so a token
+/// cannot outlive its owner's flag. `Err` is the database failing to answer,
+/// which the extractor answers `503`, never the `401` that means "revoked".
+///
+/// `last_used_at` is then written by [`touch_blueprint_token`], at most once
+/// a minute per token, best-effort and in a task of its own that the request
+/// does not wait for, so the panel's "last used" is right to the minute.
+pub async fn use_blueprint_token(
+    pool: &DbPool,
+    token_hash: &str,
+) -> Result<Option<BlueprintTokenAuth>, sqlx::Error> {
+    let found = sqlx::query!(
+        r#"SELECT id as "id!", user_id as "user_id!", label as "label!",
+                  scope as "scope!", plan_id as "plan_id?",
+                  (last_used_at IS NULL OR last_used_at < datetime('now', '-1 minute'))
+                      as "stale!: bool"
+           FROM blueprint_tokens
+           WHERE token_hash = ? AND revoked_at IS NULL
+             AND user_id IN (SELECT id FROM users WHERE is_owner = 1)"#,
+        token_hash
+    )
+    .fetch_optional(pool)
+    .await
+    .inspect_err(|e| tracing::error!("use_blueprint_token: {e}"))?;
+    let Some(r) = found else {
+        return Ok(None);
+    };
+    if r.stale {
+        // Not awaited: a touch that waits for a busy database must not hold
+        // the request it belongs to (up to the busy timeout, every time,
+        // since a failed touch stays due). And one at a time: each touch
+        // holds a pooled connection while it waits, so a touch per request
+        // would fill the pool and stall every page. A token skipped here is
+        // still due, and the next request touches it.
+        if let Some(guard) = TouchGuard::try_start() {
+            let (pool, id) = (pool.clone(), r.id);
+            tokio::spawn(async move {
+                touch_blueprint_token(&pool, id).await;
+                drop(guard);
+            });
+        }
+    }
+    Ok(Some(BlueprintTokenAuth {
+        id: r.id,
+        user_id: r.user_id,
+        label: r.label,
+        scope: TokenScope::from_row(&r.scope),
+        reach: PlanReach::from_row(r.plan_id),
+    }))
+}
+
+/// Whether a token touch is out. At most one at a time, process-wide.
+static TOUCHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The one touch allowed out; dropping it lets the next one start.
+struct TouchGuard;
+
+impl TouchGuard {
+    fn try_start() -> Option<TouchGuard> {
+        use std::sync::atomic::Ordering;
+        TOUCHING
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| TouchGuard)
+    }
+}
+
+impl Drop for TouchGuard {
+    fn drop(&mut self) {
+        TOUCHING.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Marks a token used now. Best-effort: a failure is logged and the request
+/// it belongs to goes on, since "last used" is a convenience on the panel,
+/// not a gate.
+async fn touch_blueprint_token(pool: &DbPool, id: i64) {
+    if let Err(e) = sqlx::query!(
+        "UPDATE blueprint_tokens SET last_used_at = datetime('now')
+         WHERE id = ? AND revoked_at IS NULL",
+        id
+    )
+    .execute(pool)
+    .await
+    {
+        tracing::warn!("touch_blueprint_token: {e}");
+    }
+}
+
+// ── Blueprints: what the AI routes read ────────────────────────────────────
+//
+// The AI addresses projects and plans by name. Each function takes the
+// owner's id *and* the token's reach, and both are in the WHERE: a plan the
+// token does not reach is not returned, exactly like one that does not exist.
+
+/// The names of the projects this reach covers, by name: every one of the
+/// user's for a token for every plan, empty ones included, and for a token
+/// for one plan only the project that plan is in (none once it is gone).
+pub async fn list_blueprint_projects_reached(
+    pool: &DbPool,
+    user: UserId,
+    reach: PlanReach,
+) -> Result<Vec<String>, sqlx::Error> {
+    let uid = user.get();
+    let only = reach.only();
+    sqlx::query_scalar!(
+        r#"SELECT p.name as "name!"
+           FROM blueprint_projects p
+           WHERE p.user_id = ?
+             AND (? IS NULL OR p.id IN (SELECT pl.project_id FROM blueprint_plans pl WHERE pl.id = ?))
+           ORDER BY p.name"#,
+        uid,
+        only,
+        only
+    )
+    .fetch_all(pool)
+    .await
+}
+
+/// Every plan this reach covers, across the user's projects, by project name
+/// then plan name. No payloads: this is the index.
+pub async fn list_blueprint_plans_reached(
+    pool: &DbPool,
+    user: UserId,
+    reach: PlanReach,
+) -> Result<Vec<BlueprintReachedPlan>, sqlx::Error> {
+    let uid = user.get();
+    let only = reach.only();
+    Ok(sqlx::query!(
+        r#"SELECT p.name as "project!", pl.name as "name!", pl.rev as "rev!"
+           FROM blueprint_plans pl
+           JOIN blueprint_projects p ON p.id = pl.project_id
+           WHERE p.user_id = ? AND (? IS NULL OR pl.id = ?)
+           ORDER BY p.name, pl.name"#,
+        uid,
+        only,
+        only
+    )
+    .fetch_all(pool)
+    .await?
+    .into_iter()
+    .map(|r| BlueprintReachedPlan {
+        project: r.project,
+        name: r.name,
+        rev: r.rev,
+    })
+    .collect())
+}
+
+/// The plans of the project with this name that the reach covers, payloads
+/// and all, by plan name: the project's outline.
+pub async fn list_blueprint_plans_by_name(
+    pool: &DbPool,
+    user: UserId,
+    project: &str,
+    reach: PlanReach,
+) -> Result<Vec<BlueprintNamedPlan>, sqlx::Error> {
+    let uid = user.get();
+    let only = reach.only();
+    Ok(sqlx::query!(
+        r#"SELECT pl.project_id as "project_id!", pl.id as "plan_id!", pl.name as "name!",
+                  pl.payload as "payload!", pl.rev as "rev!"
+           FROM blueprint_plans pl
+           JOIN blueprint_projects p ON p.id = pl.project_id
+           WHERE p.user_id = ? AND p.name = ? AND (? IS NULL OR pl.id = ?)
+           ORDER BY pl.name"#,
+        uid,
+        project,
+        only,
+        only
+    )
+    .fetch_all(pool)
+    .await?
+    .into_iter()
+    .map(|r| BlueprintNamedPlan {
+        project_id: r.project_id,
+        plan_id: r.plan_id,
+        name: r.name,
+        payload: r.payload,
+        rev: r.rev,
+    })
+    .collect())
+}
+
+/// One plan by its project's name and its own, if the reach covers it.
+pub async fn get_blueprint_plan_by_name(
+    pool: &DbPool,
+    user: UserId,
+    project: &str,
+    plan: &str,
+    reach: PlanReach,
+) -> Result<Option<BlueprintNamedPlan>, sqlx::Error> {
+    let uid = user.get();
+    let only = reach.only();
+    Ok(sqlx::query!(
+        r#"SELECT pl.project_id as "project_id!", pl.id as "plan_id!", pl.name as "name!",
+                  pl.payload as "payload!", pl.rev as "rev!"
+           FROM blueprint_plans pl
+           JOIN blueprint_projects p ON p.id = pl.project_id
+           WHERE p.user_id = ? AND p.name = ? AND pl.name = ? AND (? IS NULL OR pl.id = ?)"#,
+        uid,
+        project,
+        plan,
+        only,
+        only
+    )
+    .fetch_optional(pool)
+    .await?
+    .map(|r| BlueprintNamedPlan {
+        project_id: r.project_id,
+        plan_id: r.plan_id,
+        name: r.name,
+        payload: r.payload,
+        rev: r.rev,
+    }))
 }
 
 #[cfg(test)]
@@ -3621,6 +4270,77 @@ mod tests {
         // And the identity columns still work — not clobbered by a re-ALTER.
         create_session(&pool, "post-reboot", "2099-01-01T00:00:00", 1).await;
         assert!(get_session(&pool, "post-reboot").await.is_some());
+    }
+
+    /// Migration 027's backfill runs on every boot too. A plan from before
+    /// the migration (no revision at all) gets its current state as its first
+    /// one, exactly once; a plan that already has a history gains nothing.
+    #[tokio::test]
+    async fn test_the_revision_backfill_is_idempotent_across_boots() {
+        let pool = test_pool().await; // first boot
+        let p = bp_project(&pool, "site", OWNER).await;
+        let old = bp_plan(&pool, p, "from-before", OWNER).await;
+        let busy = bp_plan(&pool, p, "has-history", OWNER).await;
+        // `old` as a database from before 027 holds it: at rev 3, no revisions.
+        for rev in 1..3 {
+            let saved = save_blueprint_plan(&pool, p, old, OWNER, ONE_MACHINE, rev, &AI).await;
+            assert_eq!(saved, BlueprintSaveOutcome::Saved(rev + 1));
+            let saved = save_blueprint_plan(&pool, p, busy, OWNER, ONE_MACHINE, rev, &AI).await;
+            assert_eq!(saved, BlueprintSaveOutcome::Saved(rev + 1));
+        }
+        sqlx::query("DELETE FROM blueprint_revisions WHERE plan_id = ?")
+            .bind(old)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(bp_revisions(&pool, old).await.is_empty());
+        let before = bp_revisions(&pool, busy).await;
+        assert_eq!(before.len(), 3, "the positive control: three revisions");
+
+        run_migrations(&pool).await; // second boot: the backfill
+        let filled = bp_revisions(&pool, old).await;
+        assert_eq!(
+            filled,
+            [(3, "browser".to_string(), ONE_MACHINE.to_string())],
+            "the plan's current state, as one revision at its rev"
+        );
+        // Plain SQL cannot count a document; the history counts it on read.
+        let listed = list_blueprint_revisions(&pool, p, old, OWNER).await;
+        assert_eq!(listed[0].summary.nodes, 1);
+
+        run_migrations(&pool).await; // third boot: nothing more
+        assert_eq!(bp_revisions(&pool, old).await, filled);
+        assert_eq!(bp_revisions(&pool, busy).await, before);
+    }
+
+    /// A plan that has revisions, but none at its current rev (saved by a
+    /// binary from before 027, after a rollback), gets its current state as
+    /// a revision at that rev, so the history has a "before" for the next
+    /// write; and still only once.
+    #[tokio::test]
+    async fn test_the_backfill_fills_a_plan_saved_without_a_revision() {
+        let pool = test_pool().await;
+        let p = bp_project(&pool, "site", OWNER).await;
+        let id = bp_plan(&pool, p, "flow", OWNER).await;
+        assert_eq!(bp_revisions(&pool, id).await.len(), 1, "rev 1, at creation");
+        // Two saves the way the S1–S3 binary made them: the plan only.
+        for _ in 0..2 {
+            sqlx::query("UPDATE blueprint_plans SET payload = ?, rev = rev + 1 WHERE id = ?")
+                .bind(ONE_MACHINE)
+                .bind(id)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        run_migrations(&pool).await;
+        let revs = bp_revisions(&pool, id).await;
+        assert_eq!(revs.len(), 2, "{revs:?}");
+        assert!(
+            revs.contains(&(3, "browser".to_string(), ONE_MACHINE.to_string())),
+            "{revs:?}"
+        );
+        run_migrations(&pool).await;
+        assert_eq!(bp_revisions(&pool, id).await, revs);
     }
 
     /// Migration 015 seeds exactly one owner, and the partial unique index is
@@ -5644,6 +6364,47 @@ mod tests {
         }
     }
 
+    /// A plan the validator accepts, with one machine: its counts are 1 node.
+    const ONE_MACHINE: &str = r#"{"v":1,"root":"main","graphs":{"main":{"nodes":{"m":{"kind":"machine","out":{"z":"T"}}},"wires":[]}},"layout":{}}"#;
+    /// The same with a second machine and a wire that goes nowhere.
+    const TWO_MACHINES: &str = r#"{"v":1,"root":"main","graphs":{"main":{"nodes":{"m":{"kind":"machine","out":{"z":"T"}},"n":{"kind":"machine","in":{"z":"T"}}},"wires":[["m.z","gone.x"]]}},"layout":{}}"#;
+
+    const BROWSER: BlueprintAuthor = BlueprintAuthor::Browser;
+    /// An AI's write. Every one gets a row of its own, so tests that count
+    /// rows use it where coalescing would hide a duplicate.
+    static AI: std::sync::LazyLock<BlueprintAuthor> =
+        std::sync::LazyLock::new(|| BlueprintAuthor::Token {
+            id: 7,
+            label: "laptop".into(),
+        });
+
+    /// A plan's revision rows as the table holds them, oldest first:
+    /// `(rev, author, payload)`.
+    async fn bp_revisions(pool: &DbPool, plan: i64) -> Vec<(i64, String, String)> {
+        sqlx::query_as(
+            "SELECT rev, author, payload FROM blueprint_revisions WHERE plan_id = ? ORDER BY rev",
+        )
+        .bind(plan)
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    }
+
+    /// Moves a plan's newest revision into the past, as if its last save had
+    /// been that long ago. SQLite modifier syntax: `-11 minutes`.
+    async fn bp_backdate(pool: &DbPool, plan: i64, by: &str) {
+        sqlx::query(
+            "UPDATE blueprint_revisions SET updated_at = datetime('now', ?)
+             WHERE plan_id = ? AND rev = (SELECT MAX(rev) FROM blueprint_revisions WHERE plan_id = ?)",
+        )
+        .bind(by)
+        .bind(plan)
+        .bind(plan)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
     /// The save is one compare-and-set. Two saves that both started from rev 1
     /// cannot both land: the second learns the rev that beat it and changes
     /// nothing. That is the whole of what keeps last-write-wins out.
@@ -5654,12 +6415,12 @@ mod tests {
         let id = bp_plan(&pool, p, "flow", OWNER).await;
 
         assert_eq!(
-            save_blueprint_plan(&pool, p, id, OWNER, "first", 1).await,
+            save_blueprint_plan(&pool, p, id, OWNER, "first", 1, &BlueprintAuthor::Browser).await,
             BlueprintSaveOutcome::Saved(2)
         );
         // The same starting rev again: refused, and told rev 2 is current.
         assert_eq!(
-            save_blueprint_plan(&pool, p, id, OWNER, "second", 1).await,
+            save_blueprint_plan(&pool, p, id, OWNER, "second", 1, &BlueprintAuthor::Browser).await,
             BlueprintSaveOutcome::Stale(2)
         );
         let plan = get_blueprint_plan(&pool, p, id, OWNER).await.unwrap();
@@ -5670,15 +6431,15 @@ mod tests {
         );
         // A rev from the future is just as stale.
         assert_eq!(
-            save_blueprint_plan(&pool, p, id, OWNER, "x", 9).await,
+            save_blueprint_plan(&pool, p, id, OWNER, "x", 9, &BlueprintAuthor::Browser).await,
             BlueprintSaveOutcome::Stale(2)
         );
         assert_eq!(
-            save_blueprint_plan(&pool, p, id, OWNER, "third", 2).await,
+            save_blueprint_plan(&pool, p, id, OWNER, "third", 2, &BlueprintAuthor::Browser).await,
             BlueprintSaveOutcome::Saved(3)
         );
         assert_eq!(
-            save_blueprint_plan(&pool, p, 999, OWNER, "x", 1).await,
+            save_blueprint_plan(&pool, p, 999, OWNER, "x", 1, &BlueprintAuthor::Browser).await,
             BlueprintSaveOutcome::Missing
         );
     }
@@ -5694,7 +6455,16 @@ mod tests {
         for i in 0..8 {
             let pool = pool.clone();
             tasks.push(tokio::spawn(async move {
-                save_blueprint_plan(&pool, p, id, OWNER, &format!("writer {i}"), 1).await
+                save_blueprint_plan(
+                    &pool,
+                    p,
+                    id,
+                    OWNER,
+                    &format!("writer {i}"),
+                    1,
+                    &BlueprintAuthor::Browser,
+                )
+                .await
             }));
         }
         let mut saved = 0;
@@ -5712,6 +6482,445 @@ mod tests {
         );
     }
 
+    /// The same race, counting revisions. Every writer is an AI, so each
+    /// would add a row of its own if it got as far as writing one: eight
+    /// writers from one rev leave one Saved, seven Stale, and exactly one new
+    /// revision, holding the winner's payload.
+    #[tokio::test]
+    async fn test_racing_blueprint_saves_leave_exactly_one_revision() {
+        let pool = test_pool().await;
+        let p = bp_project(&pool, "site", OWNER).await;
+        let id = bp_plan(&pool, p, "flow", OWNER).await;
+        assert_eq!(bp_revisions(&pool, id).await.len(), 1, "rev 1's revision");
+        let mut tasks = Vec::new();
+        for i in 0..8 {
+            let pool = pool.clone();
+            tasks.push(tokio::spawn(async move {
+                let author = BlueprintAuthor::Token {
+                    id: i,
+                    label: format!("writer {i}"),
+                };
+                save_blueprint_plan(&pool, p, id, OWNER, &format!("writer {i}"), 1, &author).await
+            }));
+        }
+        let (mut saved, mut stale) = (0, 0);
+        for t in tasks {
+            match t.await.unwrap() {
+                BlueprintSaveOutcome::Saved(2) => saved += 1,
+                BlueprintSaveOutcome::Stale(2) => stale += 1,
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert_eq!((saved, stale), (1, 7));
+        let plan = get_blueprint_plan(&pool, p, id, OWNER).await.unwrap();
+        let rows = bp_revisions(&pool, id).await;
+        assert_eq!(rows.len(), 2, "one new revision, not one per writer");
+        assert_eq!(rows[1], (2, "token".to_string(), plan.payload.clone()));
+        // And it names the writer whose payload landed, nobody else.
+        let listed = list_blueprint_revisions(&pool, p, id, OWNER).await;
+        assert_eq!(listed[0].author.label(), plan.payload);
+    }
+
+    // ── Blueprint revisions ─────────────────────────────────────────────────
+
+    /// A new plan starts with a revision for rev 1, written with the plan.
+    #[tokio::test]
+    async fn test_a_new_blueprint_plan_has_its_rev_1_revision() {
+        let pool = test_pool().await;
+        let p = bp_project(&pool, "site", OWNER).await;
+        let BlueprintNameOutcome::Done(id) =
+            create_blueprint_plan(&pool, p, OWNER, "flow", ONE_MACHINE).await
+        else {
+            panic!("no plan")
+        };
+        assert_eq!(
+            bp_revisions(&pool, id).await,
+            [(1, "browser".to_string(), ONE_MACHINE.to_string())]
+        );
+        let listed = list_blueprint_revisions(&pool, p, id, OWNER).await;
+        assert_eq!(listed.len(), 1);
+        assert_eq!((listed[0].rev, listed[0].summary.nodes), (1, 1));
+        assert_eq!(listed[0].author, BlueprintAuthor::Browser);
+
+        // A plan that was refused (the name is taken, the project is not
+        // theirs) leaves no revision behind.
+        let all = |pool: DbPool| async move {
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM blueprint_revisions")
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        };
+        assert_eq!(
+            create_blueprint_plan(&pool, p, OWNER, "flow", ONE_MACHINE).await,
+            BlueprintNameOutcome::Taken
+        );
+        assert_eq!(
+            create_blueprint_plan(&pool, p, UserId(99), "theirs", ONE_MACHINE).await,
+            BlueprintNameOutcome::Missing
+        );
+        assert_eq!(all(pool.clone()).await, 1);
+    }
+
+    /// Every save that lands writes exactly one revision at its rev, with the
+    /// payload and the counts of what was saved. A stale save writes none.
+    #[tokio::test]
+    async fn test_a_save_that_lands_writes_one_revision_and_a_stale_one_none() {
+        let pool = test_pool().await;
+        let p = bp_project(&pool, "site", OWNER).await;
+        let id = bp_plan(&pool, p, "flow", OWNER).await;
+
+        let saved = save_blueprint_plan(&pool, p, id, OWNER, ONE_MACHINE, 1, &AI).await;
+        assert_eq!(saved, BlueprintSaveOutcome::Saved(2));
+        let saved = save_blueprint_plan(&pool, p, id, OWNER, TWO_MACHINES, 2, &AI).await;
+        assert_eq!(saved, BlueprintSaveOutcome::Saved(3));
+        let rows = bp_revisions(&pool, id).await;
+        assert_eq!(
+            rows.iter().map(|r| (r.0, r.2.as_str())).collect::<Vec<_>>(),
+            [(1, "{}"), (2, ONE_MACHINE), (3, TWO_MACHINES)]
+        );
+        let listed = list_blueprint_revisions(&pool, p, id, OWNER).await;
+        assert_eq!(
+            listed.iter().map(|r| r.rev).collect::<Vec<_>>(),
+            [3, 2, 1],
+            "newest first"
+        );
+        let s = listed[0].summary;
+        assert_eq!((s.nodes, s.wires, s.dangling, s.mismatch), (2, 1, 1, 0));
+        assert_eq!(listed[1].summary.nodes, 1);
+
+        // Stale, from the past and from the future, by either kind of writer:
+        // refused, and the history is exactly what it was.
+        for (rev, author) in [(1, &*AI), (2, &BROWSER), (9, &*AI)] {
+            let refused = save_blueprint_plan(&pool, p, id, OWNER, "{}", rev, author).await;
+            assert_eq!(refused, BlueprintSaveOutcome::Stale(3));
+        }
+        // Not the owner's, and not there at all.
+        for (user, plan) in [(UserId(99), id), (OWNER, 999)] {
+            let refused = save_blueprint_plan(&pool, p, plan, user, "{}", 3, &AI).await;
+            assert_eq!(refused, BlueprintSaveOutcome::Missing);
+        }
+        assert_eq!(bp_revisions(&pool, id).await, rows);
+    }
+
+    /// The revision is written in the save's own transaction: when it cannot
+    /// be written, the compare-and-set that had already matched is undone
+    /// with it. A row planted at the plan's next rev makes the revision's
+    /// INSERT fail on UNIQUE (plan_id, rev), for every kind of writer.
+    #[tokio::test]
+    async fn test_a_save_whose_revision_cannot_be_written_changes_nothing() {
+        let pool = test_pool().await;
+        let p = bp_project(&pool, "site", OWNER).await;
+        let id = bp_plan(&pool, p, "flow", OWNER).await;
+        let saved = save_blueprint_plan(&pool, p, id, OWNER, ONE_MACHINE, 1, &AI).await;
+        assert_eq!(
+            saved,
+            BlueprintSaveOutcome::Saved(2),
+            "the positive control"
+        );
+
+        // Planted as a token's row, so a browser save cannot take it for the
+        // run it is continuing and has to insert, as the other two always do.
+        sqlx::query(
+            "INSERT INTO blueprint_revisions (plan_id, rev, payload, author)
+             VALUES (?, 3, 'planted', 'token')",
+        )
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let before = bp_revisions(&pool, id).await;
+        assert_eq!(before.len(), 3);
+
+        let revert = BlueprintAuthor::Revert { of_rev: 1 };
+        for author in [&*AI, &BROWSER, &revert] {
+            let refused = save_blueprint_plan(&pool, p, id, OWNER, TWO_MACHINES, 2, author).await;
+            assert_ne!(refused, BlueprintSaveOutcome::Saved(3), "{author:?}");
+            let plan = get_blueprint_plan(&pool, p, id, OWNER).await.unwrap();
+            assert_eq!(
+                (plan.rev, plan.payload.as_str()),
+                (2, ONE_MACHINE),
+                "{author:?}: the plan's write was rolled back"
+            );
+            assert_eq!(bp_revisions(&pool, id).await, before, "{author:?}");
+        }
+
+        // Nothing was left locked or half done: with the planted row gone,
+        // the same save lands and has its one revision.
+        sqlx::query("DELETE FROM blueprint_revisions WHERE plan_id = ? AND rev = 3")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let saved = save_blueprint_plan(&pool, p, id, OWNER, TWO_MACHINES, 2, &AI).await;
+        assert_eq!(saved, BlueprintSaveOutcome::Saved(3));
+        assert_eq!(
+            bp_revisions(&pool, id).await[2],
+            (3, "token".to_string(), TWO_MACHINES.to_string())
+        );
+    }
+
+    /// The editor autosaves after every edit. Browser saves within ten
+    /// minutes of each other are one row, whose rev, payload, counts and
+    /// updated time move while its created time stays where the run began.
+    #[tokio::test]
+    async fn test_browser_saves_inside_ten_minutes_share_one_revision_row() {
+        let pool = test_pool().await;
+        let p = bp_project(&pool, "site", OWNER).await;
+        let id = bp_plan(&pool, p, "flow", OWNER).await;
+        // End rev 1's own run, so the run under test starts on a fresh row.
+        bp_backdate(&pool, id, "-11 minutes").await;
+
+        let saved = save_blueprint_plan(&pool, p, id, OWNER, ONE_MACHINE, 1, &BROWSER).await;
+        assert_eq!(saved, BlueprintSaveOutcome::Saved(2));
+        assert_eq!(bp_revisions(&pool, id).await.len(), 2, "a new run");
+        // Nine minutes on, the next save: still the same run.
+        sqlx::query(
+            "UPDATE blueprint_revisions
+             SET created_at = datetime('now', '-9 minutes'), updated_at = datetime('now', '-9 minutes')
+             WHERE plan_id = ? AND rev = 2",
+        )
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let began = list_blueprint_revisions(&pool, p, id, OWNER).await[0].clone();
+
+        let saved = save_blueprint_plan(&pool, p, id, OWNER, TWO_MACHINES, 2, &BROWSER).await;
+        assert_eq!(saved, BlueprintSaveOutcome::Saved(3));
+        let rows = bp_revisions(&pool, id).await;
+        assert_eq!(rows.len(), 2, "the save moved the run's row; it added none");
+        assert_eq!(
+            rows[1],
+            (3, "browser".to_string(), TWO_MACHINES.to_string())
+        );
+        let now = list_blueprint_revisions(&pool, p, id, OWNER).await[0].clone();
+        assert_eq!((began.summary.nodes, now.summary.nodes), (1, 2));
+        assert_eq!(now.summary.dangling, 1);
+        assert_eq!(now.created_at, began.created_at, "the run began then");
+        assert!(now.updated_at > began.updated_at, "and was last saved now");
+        // Rev 2 is no longer in the history: the run holds only its latest.
+        assert!(get_blueprint_revision_payload(&pool, p, id, OWNER, 2)
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            get_blueprint_revision_payload(&pool, p, id, OWNER, 3)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(TWO_MACHINES)
+        );
+    }
+
+    /// What ends a run: more than ten minutes since its last save, an AI
+    /// write, a revert. The browser save after any of them starts a new row.
+    #[tokio::test]
+    async fn test_a_browser_save_after_a_pause_an_ai_write_or_a_revert_starts_a_new_row() {
+        let pool = test_pool().await;
+        let p = bp_project(&pool, "site", OWNER).await;
+        let id = bp_plan(&pool, p, "flow", OWNER).await;
+        let authors = |pool: DbPool| async move {
+            bp_revisions(&pool, id)
+                .await
+                .into_iter()
+                .map(|r| (r.0, r.1))
+                .collect::<Vec<_>>()
+        };
+        let own = |rev: i64, who: &str| (rev, who.to_string());
+
+        // The positive control: straight after the plan was made, the first
+        // browser save continues rev 1's row.
+        save_blueprint_plan(&pool, p, id, OWNER, "a", 1, &BROWSER).await;
+        assert_eq!(authors(pool.clone()).await, [own(2, "browser")]);
+
+        // More than ten minutes later.
+        bp_backdate(&pool, id, "-11 minutes").await;
+        save_blueprint_plan(&pool, p, id, OWNER, "b", 2, &BROWSER).await;
+        assert_eq!(
+            authors(pool.clone()).await,
+            [own(2, "browser"), own(3, "browser")]
+        );
+
+        // After an AI write: the AI's row is its own, and so is the next.
+        save_blueprint_plan(&pool, p, id, OWNER, "c", 3, &AI).await;
+        save_blueprint_plan(&pool, p, id, OWNER, "d", 4, &BROWSER).await;
+        // After a revert, likewise.
+        let revert = BlueprintAuthor::Revert { of_rev: 2 };
+        save_blueprint_plan(&pool, p, id, OWNER, "a", 5, &revert).await;
+        save_blueprint_plan(&pool, p, id, OWNER, "e", 6, &BROWSER).await;
+        assert_eq!(
+            authors(pool.clone()).await,
+            [
+                own(2, "browser"),
+                own(3, "browser"),
+                own(4, "token"),
+                own(5, "browser"),
+                own(6, "revert"),
+                own(7, "browser"),
+            ]
+        );
+        // Two AI writes in a row never share one, however close together.
+        save_blueprint_plan(&pool, p, id, OWNER, "f", 7, &AI).await;
+        save_blueprint_plan(&pool, p, id, OWNER, "g", 8, &AI).await;
+        assert_eq!(authors(pool.clone()).await.len(), 8);
+        let listed = list_blueprint_revisions(&pool, p, id, OWNER).await;
+        assert_eq!(listed[2].author.label(), "browser");
+        assert_eq!(listed[3].author.label(), "revert of rev 2");
+        assert_eq!(
+            latest_blueprint_author(&pool, p, id, OWNER).await,
+            Some(AI.clone())
+        );
+    }
+
+    /// An AI's revision carries the token's id and its label, copied onto the
+    /// row: revoking the token afterwards changes nothing the history says.
+    #[tokio::test]
+    async fn test_an_ai_revision_names_its_token_even_after_the_token_is_revoked() {
+        let pool = test_pool().await;
+        let p = bp_project(&pool, "site", OWNER).await;
+        let id = bp_plan(&pool, p, "flow", OWNER).await;
+        let token = create_blueprint_token(
+            &pool,
+            OWNER,
+            "claude-laptop",
+            "bp_abcde",
+            "hash",
+            TokenScope::Write,
+            PlanReach::All,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let author = BlueprintAuthor::Token {
+            id: token,
+            label: "claude-laptop".into(),
+        };
+        save_blueprint_plan(&pool, p, id, OWNER, ONE_MACHINE, 1, &author).await;
+
+        let read = |pool: DbPool| async move {
+            list_blueprint_revisions(&pool, p, id, OWNER).await[0]
+                .author
+                .clone()
+        };
+        assert_eq!(read(pool.clone()).await, author);
+        let row: (Option<i64>, Option<String>) = sqlx::query_as(
+            "SELECT token_id, token_label FROM blueprint_revisions WHERE plan_id = ? AND rev = 2",
+        )
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(row, (Some(token), Some("claude-laptop".to_string())));
+
+        assert!(revoke_blueprint_token(&pool, token, OWNER).await.unwrap());
+        assert!(
+            use_blueprint_token(&pool, "hash").await.unwrap().is_none(),
+            "revoked"
+        );
+        assert_eq!(
+            read(pool.clone()).await,
+            author,
+            "the history still names it"
+        );
+        assert_eq!(read(pool.clone()).await.label(), "claude-laptop");
+    }
+
+    /// Deleting a plan deletes its revisions, deleting a project those of
+    /// every plan in it, and neither touches anyone else's.
+    #[tokio::test]
+    async fn test_deleting_a_blueprint_plan_or_project_deletes_only_its_revisions() {
+        let pool = test_pool().await;
+        let a = bp_project(&pool, "a", OWNER).await;
+        let b = bp_project(&pool, "b", OWNER).await;
+        let one = bp_plan(&pool, a, "one", OWNER).await;
+        let two = bp_plan(&pool, a, "two", OWNER).await;
+        let kept = bp_plan(&pool, b, "kept", OWNER).await;
+        for plan in [(a, one), (a, two), (b, kept)] {
+            let saved = save_blueprint_plan(&pool, plan.0, plan.1, OWNER, "x", 1, &AI).await;
+            assert_eq!(saved, BlueprintSaveOutcome::Saved(2));
+        }
+        let count = |pool: DbPool, plan: i64| async move { bp_revisions(&pool, plan).await.len() };
+        assert_eq!(count(pool.clone(), one).await, 2, "the positive control");
+
+        // Not theirs, or the wrong project: nothing is deleted.
+        assert!(!delete_blueprint_plan(&pool, a, one, UserId(99)).await);
+        assert!(!delete_blueprint_plan(&pool, b, one, OWNER).await);
+        assert!(!delete_blueprint_project(&pool, a, UserId(99)).await);
+        assert_eq!(count(pool.clone(), one).await, 2);
+
+        assert!(delete_blueprint_plan(&pool, a, one, OWNER).await);
+        assert_eq!(count(pool.clone(), one).await, 0);
+        assert_eq!(count(pool.clone(), two).await, 2);
+        assert_eq!(count(pool.clone(), kept).await, 2);
+
+        assert!(delete_blueprint_project(&pool, a, OWNER).await);
+        assert_eq!(count(pool.clone(), two).await, 0);
+        assert_eq!(count(pool.clone(), kept).await, 2, "another project's plan");
+    }
+
+    /// `scripts/seed-blueprints.sql` is loaded by hand into a dev database,
+    /// sometimes twice. Each run leaves every seeded plan at rev 1 with
+    /// exactly one revision, and the history can count it.
+    #[tokio::test]
+    async fn test_the_seed_script_reruns_and_leaves_each_plan_one_revision() {
+        let pool = test_pool().await;
+        for run in 1..=2 {
+            sqlx::raw_sql(include_str!("../scripts/seed-blueprints.sql"))
+                .execute(&pool)
+                .await
+                .unwrap();
+            let plans = list_blueprint_plans(&pool, OWNER).await;
+            assert_eq!(plans.len(), 4, "run {run}");
+            for plan in &plans {
+                let revs = list_blueprint_revisions(&pool, plan.project_id, plan.id, OWNER).await;
+                assert_eq!(revs.len(), 1, "{} on run {run}", plan.name);
+                assert_eq!((revs[0].rev, plan.rev), (1, 1), "{}", plan.name);
+            }
+            let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM blueprint_revisions")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(total, 4, "the first run's revisions went with its plans");
+            let flow = plans.iter().find(|p| p.name == "request-flow").unwrap();
+            let revs = list_blueprint_revisions(&pool, flow.project_id, flow.id, OWNER).await;
+            let s = revs[0].summary;
+            assert_eq!((s.nodes, s.wires, s.dangling, s.mismatch), (11, 14, 1, 1));
+        }
+    }
+
+    /// Revisions are reached through the plan's project, like the plan: for
+    /// another user, or under the wrong project, they do not exist.
+    #[tokio::test]
+    async fn test_blueprint_revisions_are_not_reachable_by_another_user() {
+        let pool = test_pool().await;
+        let p = bp_project(&pool, "site", OWNER).await;
+        let id = bp_plan(&pool, p, "flow", OWNER).await;
+        let other = UserId(create_user(&pool, "sam", "hash").await.unwrap());
+        let theirs = bp_project(&pool, "theirs", other).await;
+
+        // The positive control: the owner reaches all three.
+        assert_eq!(list_blueprint_revisions(&pool, p, id, OWNER).await.len(), 1);
+        assert!(get_blueprint_revision_payload(&pool, p, id, OWNER, 1)
+            .await
+            .unwrap()
+            .is_some());
+        assert!(latest_blueprint_author(&pool, p, id, OWNER).await.is_some());
+
+        // As another user, and as the owner through a project it is not in.
+        for (project, user) in [(p, other), (theirs, other), (theirs, OWNER)] {
+            assert!(list_blueprint_revisions(&pool, project, id, user)
+                .await
+                .is_empty());
+            assert!(get_blueprint_revision_payload(&pool, project, id, user, 1)
+                .await
+                .unwrap()
+                .is_none());
+            assert!(latest_blueprint_author(&pool, project, id, user)
+                .await
+                .is_none());
+        }
+    }
+
     /// Every way into a plan or project by id, as another user: each one
     /// answers like the id does not exist, and changes nothing.
     #[tokio::test]
@@ -5726,7 +6935,7 @@ mod tests {
         assert!(get_blueprint_project(&pool, p, alex).await.is_none());
         assert!(get_blueprint_plan(&pool, p, id, alex).await.is_none());
         assert_eq!(
-            save_blueprint_plan(&pool, p, id, alex, "theirs", 1).await,
+            save_blueprint_plan(&pool, p, id, alex, "theirs", 1, &BlueprintAuthor::Browser).await,
             BlueprintSaveOutcome::Missing,
             "a stale/fresh answer would confirm the plan exists"
         );
@@ -5764,7 +6973,7 @@ mod tests {
         let id = bp_plan(&pool, a, "flow", OWNER).await;
         assert!(get_blueprint_plan(&pool, b, id, OWNER).await.is_none());
         assert_eq!(
-            save_blueprint_plan(&pool, b, id, OWNER, "x", 1).await,
+            save_blueprint_plan(&pool, b, id, OWNER, "x", 1, &BlueprintAuthor::Browser).await,
             BlueprintSaveOutcome::Missing
         );
         assert!(!delete_blueprint_plan(&pool, b, id, OWNER).await);
@@ -5821,5 +7030,583 @@ mod tests {
         let left = list_blueprint_plans(&pool, OWNER).await;
         assert_eq!(left.iter().map(|p| p.id).collect::<Vec<_>>(), [kept]);
         assert!(!delete_blueprint_project(&pool, a, OWNER).await, "twice");
+    }
+
+    // ── Blueprint tokens ────────────────────────────────────────────────────
+
+    async fn bp_token(pool: &DbPool, user: UserId, hash: &str, reach: PlanReach) -> Option<i64> {
+        create_blueprint_token(
+            pool,
+            user,
+            "label",
+            "bp_abcde",
+            hash,
+            TokenScope::Read,
+            reach,
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_blueprint_token_lookup_is_by_hash_and_only_while_live() {
+        let pool = test_pool().await;
+        let id = bp_token(&pool, OWNER, "hash-one", PlanReach::All)
+            .await
+            .unwrap();
+        let found = use_blueprint_token(&pool, "hash-one")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((found.id, found.user_id), (id, OWNER.get()));
+        assert_eq!(found.scope, TokenScope::Read);
+        assert_eq!(found.reach, PlanReach::All);
+        assert!(use_blueprint_token(&pool, "hash-two")
+            .await
+            .unwrap()
+            .is_none());
+        assert!(use_blueprint_token(&pool, "").await.unwrap().is_none());
+
+        assert!(revoke_blueprint_token(&pool, id, OWNER).await.unwrap());
+        assert!(use_blueprint_token(&pool, "hash-one")
+            .await
+            .unwrap()
+            .is_none());
+        // The row is kept, and a second revoke keeps the first time.
+        let first = list_blueprint_tokens(&pool, OWNER).await[0]
+            .revoked_at
+            .clone();
+        assert!(first.is_some());
+        assert!(revoke_blueprint_token(&pool, id, OWNER).await.unwrap());
+        assert_eq!(
+            list_blueprint_tokens(&pool, OWNER).await[0].revoked_at,
+            first
+        );
+    }
+
+    /// Two tokens can never share a hash: the lookup would not know whose
+    /// scope to apply.
+    #[tokio::test]
+    async fn test_blueprint_token_hashes_are_unique() {
+        let pool = test_pool().await;
+        assert!(bp_token(&pool, OWNER, "same", PlanReach::All)
+            .await
+            .is_some());
+        // The UNIQUE index refuses the second, and the refusal is an error,
+        // which the mint reports as "could not save that", not a token.
+        let again = create_blueprint_token(
+            &pool,
+            OWNER,
+            "label",
+            "bp_abcde",
+            "same",
+            TokenScope::Read,
+            PlanReach::All,
+        )
+        .await;
+        assert!(again.is_err(), "{again:?}");
+        assert_eq!(list_blueprint_tokens(&pool, OWNER).await.len(), 1);
+    }
+
+    /// A token can be scoped only to a plan of the user minting it. The check
+    /// is in the INSERT, so a guessed plan id stores nothing.
+    #[tokio::test]
+    async fn test_blueprint_token_can_only_be_scoped_to_your_own_plan() {
+        let pool = test_pool().await;
+        let alex = UserId(create_user(&pool, "alex", "hash").await.unwrap());
+        let p = bp_project(&pool, "site", OWNER).await;
+        let plan = bp_plan(&pool, p, "flow", OWNER).await;
+
+        assert!(bp_token(&pool, OWNER, "mine", PlanReach::Only(plan))
+            .await
+            .is_some());
+        assert!(bp_token(&pool, alex, "theirs", PlanReach::Only(plan))
+            .await
+            .is_none());
+        assert!(bp_token(&pool, OWNER, "nothing", PlanReach::Only(999))
+            .await
+            .is_none());
+        assert!(list_blueprint_tokens(&pool, alex).await.is_empty());
+        let mine = list_blueprint_tokens(&pool, OWNER).await;
+        assert_eq!(mine.len(), 1);
+        assert_eq!(mine[0].plan_name.as_deref(), Some("site / flow"));
+    }
+
+    #[tokio::test]
+    async fn test_blueprint_tokens_are_listed_and_revoked_only_by_their_user() {
+        let pool = test_pool().await;
+        let alex = UserId(create_user(&pool, "alex", "hash").await.unwrap());
+        let id = bp_token(&pool, OWNER, "mine", PlanReach::All)
+            .await
+            .unwrap();
+        assert!(list_blueprint_tokens(&pool, alex).await.is_empty());
+        assert!(!revoke_blueprint_token(&pool, id, alex).await.unwrap());
+        assert!(list_blueprint_tokens(&pool, OWNER).await[0]
+            .revoked_at
+            .is_none());
+        assert!(use_blueprint_token(&pool, "mine").await.unwrap().is_some());
+    }
+
+    /// The by-name reads take the user and the reach, and both bind: another
+    /// user's names find nothing, and `Only` finds its one plan and no other.
+    #[tokio::test]
+    async fn test_blueprint_reads_by_name_are_scoped_by_user_and_reach() {
+        let pool = test_pool().await;
+        let alex = UserId(create_user(&pool, "alex", "hash").await.unwrap());
+        let p = bp_project(&pool, "site", OWNER).await;
+        let flow = bp_plan(&pool, p, "flow", OWNER).await;
+        let notes = bp_plan(&pool, p, "notes", OWNER).await;
+        let all = PlanReach::All;
+        let only = PlanReach::Only(notes);
+
+        // Positive controls: the owner, reaching everything.
+        let got = get_blueprint_plan_by_name(&pool, OWNER, "site", "flow", all)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((got.project_id, got.plan_id, got.rev), (p, flow, 1));
+        let names = |plans: Vec<BlueprintNamedPlan>| {
+            plans.into_iter().map(|pl| pl.name).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names(
+                list_blueprint_plans_by_name(&pool, OWNER, "site", all)
+                    .await
+                    .unwrap()
+            ),
+            ["flow", "notes"]
+        );
+        assert_eq!(
+            list_blueprint_plans_reached(&pool, OWNER, all)
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+
+        // One plan only.
+        assert!(
+            get_blueprint_plan_by_name(&pool, OWNER, "site", "flow", only)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            get_blueprint_plan_by_name(&pool, OWNER, "site", "notes", only)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            names(
+                list_blueprint_plans_by_name(&pool, OWNER, "site", only)
+                    .await
+                    .unwrap()
+            ),
+            ["notes"]
+        );
+        let reached = list_blueprint_plans_reached(&pool, OWNER, only)
+            .await
+            .unwrap();
+        assert_eq!(reached.len(), 1);
+        assert_eq!(
+            (reached[0].project.as_str(), reached[0].name.as_str()),
+            ("site", "notes")
+        );
+
+        // Another user, same names, either reach.
+        for reach in [all, only] {
+            assert!(
+                get_blueprint_plan_by_name(&pool, alex, "site", "notes", reach)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(list_blueprint_plans_by_name(&pool, alex, "site", reach)
+                .await
+                .unwrap()
+                .is_empty());
+            assert!(list_blueprint_plans_reached(&pool, alex, reach)
+                .await
+                .unwrap()
+                .is_empty());
+        }
+
+        // A plan under the wrong project's name.
+        bp_project(&pool, "other", OWNER).await;
+        assert!(
+            get_blueprint_plan_by_name(&pool, OWNER, "other", "flow", all)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    // ── Blueprints: reads that are reads, and errors that are errors ───────
+
+    /// A file database (the lock below needs two connections) whose pool
+    /// waits at most 200 ms for a lock.
+    async fn file_pool(name: &str) -> (DbPool, std::path::PathBuf) {
+        let path = std::env::temp_dir().join(format!(
+            "bp-{name}-{}-{}.db",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        let options = SqliteConnectOptions::from_str(&format!("sqlite:{}", path.display()))
+            .unwrap()
+            .create_if_missing(true)
+            .busy_timeout(std::time::Duration::from_millis(200));
+        let pool = SqlitePoolOptions::new()
+            .max_connections(2)
+            .connect_with(options)
+            .await
+            .unwrap();
+        run_migrations(&pool).await;
+        (pool, path)
+    }
+
+    /// The token check reads. While another connection holds the write lock,
+    /// a token is still let in, fresh or due a touch, and the touch it is
+    /// due fails quietly rather than failing the request.
+    #[tokio::test]
+    async fn test_a_token_is_looked_up_without_the_write_lock() {
+        use sqlx::Connection;
+        let (pool, path) = file_pool("lock").await;
+        bp_token(&pool, OWNER, "fresh", PlanReach::All)
+            .await
+            .unwrap();
+        bp_token(&pool, OWNER, "due", PlanReach::All).await.unwrap();
+        assert!(use_blueprint_token(&pool, "fresh").await.unwrap().is_some());
+
+        let mut writer = sqlx::SqliteConnection::connect(&format!("sqlite:{}", path.display()))
+            .await
+            .unwrap();
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut writer)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE users SET name = name")
+            .execute(&mut writer)
+            .await
+            .unwrap();
+
+        assert!(use_blueprint_token(&pool, "fresh").await.unwrap().is_some());
+        // A token due its touch is let in without waiting for the lock: the
+        // touch is not the request's to wait for (this pool would wait 200 ms).
+        let t = std::time::Instant::now();
+        assert!(use_blueprint_token(&pool, "due").await.unwrap().is_some());
+        assert!(
+            t.elapsed() < std::time::Duration::from_millis(150),
+            "{:?}",
+            t.elapsed()
+        );
+        assert!(use_blueprint_token(&pool, "nope").await.unwrap().is_none());
+
+        sqlx::query("ROLLBACK").execute(&mut writer).await.unwrap();
+        drop(writer);
+        pool.close().await;
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// The touch runs in a task of its own; this gives it time to land.
+    async fn touch_settles() {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    /// `last_used_at` is written at most once a minute per token.
+    #[tokio::test]
+    async fn test_last_used_is_touched_at_most_once_a_minute() {
+        let pool = test_pool().await;
+        let id = bp_token(&pool, OWNER, "t", PlanReach::All).await.unwrap();
+        let last = || async {
+            sqlx::query_scalar::<_, Option<String>>(
+                "SELECT last_used_at FROM blueprint_tokens WHERE id = ?",
+            )
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        };
+        let set = |at: &'static str| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query(&format!(
+                    "UPDATE blueprint_tokens SET last_used_at = {at} WHERE id = ?"
+                ))
+                .bind(id)
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+        };
+        // A due token is touched by a request, or (when another touch is
+        // out: one at a time, process-wide, and other tests run alongside)
+        // by a later one, since it stays due until it is.
+        let touched_by_use = || async {
+            let before = last().await;
+            for _ in 0..50 {
+                use_blueprint_token(&pool, "t").await.unwrap().unwrap();
+                touch_settles().await;
+                if last().await != before {
+                    return true;
+                }
+            }
+            false
+        };
+        assert_eq!(last().await, None);
+        assert!(touched_by_use().await, "the first use marks it");
+
+        set("datetime('now', '-30 seconds')").await;
+        let before = last().await;
+        use_blueprint_token(&pool, "t").await.unwrap().unwrap();
+        touch_settles().await;
+        assert_eq!(last().await, before, "within the minute: not written");
+
+        set("datetime('now', '-2 minutes')").await;
+        assert!(touched_by_use().await, "after it: written");
+    }
+
+    /// A revoke that lands between a token's lookup and its touch is not
+    /// followed by a "last used" after it.
+    #[tokio::test]
+    async fn test_a_revoked_token_is_never_touched() {
+        let pool = test_pool().await;
+        let id = bp_token(&pool, OWNER, "t", PlanReach::All).await.unwrap();
+        assert!(revoke_blueprint_token(&pool, id, OWNER).await.unwrap());
+        touch_blueprint_token(&pool, id).await;
+        let last: Option<String> =
+            sqlx::query_scalar("SELECT last_used_at FROM blueprint_tokens WHERE id = ?")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(last, None);
+    }
+
+    /// A database that cannot answer is an error, never the "no such row"
+    /// that the routes would answer `401` or `404`.
+    #[tokio::test]
+    async fn test_a_database_error_is_not_read_as_a_missing_row() {
+        let pool = test_pool().await;
+        let p = bp_project(&pool, "site", OWNER).await;
+        let id = bp_plan(&pool, p, "flow", OWNER).await;
+        bp_token(&pool, OWNER, "t", PlanReach::All).await.unwrap();
+        pool.close().await;
+
+        assert!(use_blueprint_token(&pool, "t").await.is_err());
+        assert!(try_get_blueprint_plan(&pool, p, id, OWNER).await.is_err());
+        assert!(get_blueprint_revision_payload(&pool, p, id, OWNER, 1)
+            .await
+            .is_err());
+        assert!(
+            list_blueprint_projects_reached(&pool, OWNER, PlanReach::All)
+                .await
+                .is_err()
+        );
+        assert!(list_blueprint_plans_reached(&pool, OWNER, PlanReach::All)
+            .await
+            .is_err());
+        assert!(
+            list_blueprint_plans_by_name(&pool, OWNER, "site", PlanReach::All)
+                .await
+                .is_err()
+        );
+        assert!(
+            get_blueprint_plan_by_name(&pool, OWNER, "site", "flow", PlanReach::All)
+                .await
+                .is_err()
+        );
+        assert!(revoke_blueprint_token(&pool, 1, OWNER).await.is_err());
+        assert_eq!(
+            save_blueprint_plan(
+                &pool,
+                p,
+                id,
+                OWNER,
+                blueprint_doc::EMPTY_PLAN,
+                1,
+                &BlueprintAuthor::Browser
+            )
+            .await,
+            BlueprintSaveOutcome::Failed
+        );
+    }
+
+    /// A save that fails part-way is `Failed`, and leaves the plan as it was.
+    #[tokio::test]
+    async fn test_a_save_the_database_refuses_is_failed_not_missing() {
+        let pool = test_pool().await;
+        let p = bp_project(&pool, "site", OWNER).await;
+        let id = bp_plan(&pool, p, "flow", OWNER).await;
+        sqlx::query(
+            "CREATE TRIGGER no_revisions BEFORE INSERT ON blueprint_revisions
+             BEGIN SELECT RAISE(ABORT, 'refused for the test'); END",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let saved = save_blueprint_plan(
+            &pool,
+            p,
+            id,
+            OWNER,
+            blueprint_doc::EMPTY_PLAN,
+            1,
+            &BlueprintAuthor::Token {
+                id: 1,
+                label: "t".into(),
+            },
+        )
+        .await;
+        assert_eq!(saved, BlueprintSaveOutcome::Failed);
+        assert_eq!(
+            get_blueprint_plan(&pool, p, id, OWNER).await.unwrap().rev,
+            1
+        );
+    }
+
+    /// The project list an AI token sees: every project for a token for every
+    /// plan, only its plan's project for a token for one, none once that
+    /// plan is gone.
+    #[tokio::test]
+    async fn test_projects_reached_follow_the_tokens_reach() {
+        let pool = test_pool().await;
+        let site = bp_project(&pool, "site", OWNER).await;
+        bp_project(&pool, "empty", OWNER).await;
+        let other = bp_project(&pool, "other", OWNER).await;
+        let flow = bp_plan(&pool, site, "flow", OWNER).await;
+        bp_plan(&pool, other, "x", OWNER).await;
+        let alex = UserId(create_user(&pool, "alex", "hash").await.unwrap());
+        bp_project(&pool, "alexs", alex).await;
+
+        assert_eq!(
+            list_blueprint_projects_reached(&pool, OWNER, PlanReach::All)
+                .await
+                .unwrap(),
+            ["empty", "other", "site"]
+        );
+        assert_eq!(
+            list_blueprint_projects_reached(&pool, OWNER, PlanReach::Only(flow))
+                .await
+                .unwrap(),
+            ["site"]
+        );
+        assert!(
+            list_blueprint_projects_reached(&pool, alex, PlanReach::Only(flow))
+                .await
+                .unwrap()
+                .is_empty(),
+            "another user's plan reaches nothing"
+        );
+        assert!(delete_blueprint_plan(&pool, site, flow, OWNER).await);
+        assert!(
+            list_blueprint_projects_reached(&pool, OWNER, PlanReach::Only(flow))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// Why the read-then-write functions open with `BEGIN IMMEDIATE`. A
+    /// deferred transaction that has read holds a shared lock; when another
+    /// connection is committing (it holds the write lock and waits for that
+    /// shared lock to clear), the first one's write cannot wait without a
+    /// deadlock, so SQLite fails it at once, busy timeout or not. Opened with
+    /// `begin_immediate`, the same read-then-write takes the write lock
+    /// first and both land.
+    #[tokio::test]
+    async fn test_a_read_then_write_survives_a_concurrent_writer_only_when_immediate() {
+        use sqlx::Connection;
+        let (pool, path) = file_pool("immediate").await;
+        let url = format!("sqlite:{}", path.display());
+        let other_writer = |url: String| {
+            tokio::spawn(async move {
+                let mut b = sqlx::SqliteConnection::connect(&url).await.unwrap();
+                sqlx::query("BEGIN IMMEDIATE").execute(&mut b).await?;
+                sqlx::query("UPDATE users SET name = name")
+                    .execute(&mut b)
+                    .await?;
+                sqlx::query("COMMIT").execute(&mut b).await.map(|_| ())
+            })
+        };
+
+        // Deferred: read, let the other writer reach its commit, then write.
+        let mut a = pool.begin().await.unwrap();
+        sqlx::query("SELECT COUNT(*) FROM users")
+            .fetch_one(&mut *a)
+            .await
+            .unwrap();
+        let b = other_writer(url.clone());
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let write = sqlx::query("UPDATE users SET name = name")
+            .execute(&mut *a)
+            .await;
+        assert!(write.is_err(), "the control: deferred fails at once");
+        drop(a);
+        b.await.unwrap().unwrap();
+
+        // Immediate: the same, and both land.
+        let mut a = begin_immediate(&pool).await.unwrap();
+        sqlx::query("SELECT COUNT(*) FROM users")
+            .fetch_one(&mut *a)
+            .await
+            .unwrap();
+        let b = other_writer(url.clone());
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        sqlx::query("UPDATE users SET name = name")
+            .execute(&mut *a)
+            .await
+            .unwrap();
+        a.commit().await.unwrap();
+        b.await.unwrap().unwrap();
+
+        pool.close().await;
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// The six functions that read and then write in one transaction open it
+    /// with `begin_immediate`.
+    #[test]
+    fn test_the_read_then_write_transactions_begin_immediate() {
+        let src = include_str!("db.rs");
+        for f in [
+            "set_post_tags",
+            "delete_post_and_get_urls",
+            "take_challenge",
+            "delete_food_item",
+            "create_recipe_from_slot",
+            "delete_task_image",
+        ] {
+            let at = src.find(&format!("pub async fn {f}(")).expect(f);
+            let body = &src[at..at + src[at..].find("\n}\n").unwrap()];
+            assert!(body.contains("begin_immediate(pool)"), "{f}");
+            assert!(!body.contains("pool.begin()"), "{f}");
+        }
+    }
+
+    /// One token touch at a time: a second cannot start while the first is
+    /// out, and can once it is done. Tests share the process-wide flag, so
+    /// this asks only what its own guard implies.
+    #[test]
+    fn test_only_one_touch_is_out_at_a_time() {
+        // Another test's touch may be out; wait it out.
+        let first = loop {
+            if let Some(g) = TouchGuard::try_start() {
+                break g;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert!(
+            TouchGuard::try_start().is_none(),
+            "a second while one is out"
+        );
+        drop(first);
+        let again = loop {
+            if let Some(g) = TouchGuard::try_start() {
+                break g;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        drop(again);
     }
 }

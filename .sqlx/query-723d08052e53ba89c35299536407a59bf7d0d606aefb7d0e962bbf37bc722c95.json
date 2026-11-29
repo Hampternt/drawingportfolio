@@ -1,0 +1,74 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT t.id as \"id!\", t.label as \"label!\", t.prefix as \"prefix!\",\n                  t.scope as \"scope!\", t.plan_id as \"plan_id?\",\n                  t.created_at as \"created_at!\", t.last_used_at as \"last_used_at?\",\n                  t.revoked_at as \"revoked_at?\",\n                  p.name as \"project_name?\", pl.name as \"plan_name?\"\n           FROM blueprint_tokens t\n           LEFT JOIN blueprint_plans pl ON pl.id = t.plan_id\n           LEFT JOIN blueprint_projects p ON p.id = pl.project_id AND p.user_id = t.user_id\n           WHERE t.user_id = ?\n           ORDER BY (t.revoked_at IS NOT NULL), t.id DESC",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer"
+      },
+      {
+        "name": "label!",
+        "ordinal": 1,
+        "type_info": "Text"
+      },
+      {
+        "name": "prefix!",
+        "ordinal": 2,
+        "type_info": "Text"
+      },
+      {
+        "name": "scope!",
+        "ordinal": 3,
+        "type_info": "Text"
+      },
+      {
+        "name": "plan_id?",
+        "ordinal": 4,
+        "type_info": "Integer"
+      },
+      {
+        "name": "created_at!",
+        "ordinal": 5,
+        "type_info": "Text"
+      },
+      {
+        "name": "last_used_at?",
+        "ordinal": 6,
+        "type_info": "Text"
+      },
+      {
+        "name": "revoked_at?",
+        "ordinal": 7,
+        "type_info": "Text"
+      },
+      {
+        "name": "project_name?",
+        "ordinal": 8,
+        "type_info": "Text"
+      },
+      {
+        "name": "plan_name?",
+        "ordinal": 9,
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      true,
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "723d08052e53ba89c35299536407a59bf7d0d606aefb7d0e962bbf37bc722c95"
+}

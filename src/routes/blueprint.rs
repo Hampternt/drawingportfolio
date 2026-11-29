@@ -21,15 +21,26 @@
 //!   owner's user id as well, so an id that is not theirs behaves exactly like
 //!   one that does not exist.
 //!
+//! Every accepted save is kept as a revision (`blueprint_revisions`, written
+//! by `db::save_blueprint_plan` in the save's own transaction). The History
+//! tab lists them, and a revert is one more save: the owner's, with
+//! `If-Match`, landing as a new rev.
+//!
 //! The demo is a committed file loaded with `include_str!`. It is never
 //! seeded into the database, so it cannot be edited by anyone.
+//!
+//! Two neighbours share this section. [`super::blueprint_tokens`] is the
+//! owner's token panel at `/blueprints/tokens`, and [`super::blueprint_ai`]
+//! is what those tokens open, under `/api/blueprints/ai/`. Nothing in this
+//! file accepts a token: every extractor here reads the session cookie.
 
 use crate::{
     blueprint_doc::{self, Outline, Summary},
     db,
-    middleware::{OptionalAdmin, OptionalOwner, RequireOwner},
+    middleware::{db_unavailable, OptionalAdmin, OptionalOwner, RequireOwner},
     models::{
-        BlueprintNameOutcome, BlueprintPlanSummary, BlueprintProject, BlueprintSaveOutcome, UserId,
+        BlueprintAuthor, BlueprintNameOutcome, BlueprintPlanSummary, BlueprintProject,
+        BlueprintRevision, BlueprintSaveOutcome, UserId,
     },
     AppState,
 };
@@ -47,7 +58,8 @@ use std::sync::Arc;
 
 /// The visitor demo: the site's own request flow. Committed once and never
 /// seeded, so nothing can write to it.
-const DEMO_PLAN: &str = include_str!("../../docs/design/blueprint-planner/demo-plan.json");
+pub(super) const DEMO_PLAN: &str =
+    include_str!("../../docs/design/blueprint-planner/demo-plan.json");
 
 /// Makes JSON safe inside `<script type="application/json">`. The browser
 /// never runs it, but it does look for `</script` to end the element, and port
@@ -59,13 +71,13 @@ fn script_safe(json: &str) -> String {
         .replace('&', "\\u0026")
 }
 
-fn not_found() -> Response {
+pub(super) fn not_found() -> Response {
     StatusCode::NOT_FOUND.into_response()
 }
 
 /// A path id. Anything that is not a positive number is a 404 like any other
 /// id that does not exist, rather than the 400 a typed `Path<i64>` would give.
-fn path_id(s: &str) -> Option<i64> {
+pub(super) fn path_id(s: &str) -> Option<i64> {
     s.parse::<i64>().ok().filter(|n| *n > 0)
 }
 
@@ -89,7 +101,7 @@ pub struct RailPlan {
     pub current: bool,
 }
 
-async fn rail(
+pub(super) async fn rail(
     state: &AppState,
     owner: UserId,
     open_project: Option<i64>,
@@ -191,6 +203,11 @@ struct PlanTemplate {
     save_url: String,
     /// Where the editor fetches the outline from after a save.
     outline_url: String,
+    /// Where the open tab asks whether the plan changed elsewhere.
+    rev_url: String,
+    /// Where the editor fetches the History tab from after a save.
+    history_url: String,
+    history: HistoryTemplate,
     summary: Summary,
     doc_json: String,
     outline: Outline,
@@ -297,6 +314,9 @@ async fn plan_page(
             editable: true,
             save_url: format!("/api/blueprints/{pid}/{plid}"),
             outline_url: format!("/blueprints/{pid}/{plid}/outline"),
+            rev_url: format!("/blueprints/{pid}/{plid}/rev"),
+            history_url: format!("/blueprints/{pid}/{plid}/history"),
+            history: history(&state, pid, plid, owner).await,
             summary: outline.summary,
             doc_json: script_safe(&plan.payload),
             outline,
@@ -468,9 +488,51 @@ async fn outline_fragment(
     .into_response()
 }
 
+/// `GET /blueprints/{project}/{plan}/rev`: the plan's rev right now, for the
+/// open tab's poll. It is how a tab learns that an AI (or another tab) saved
+/// this plan: a rev newer than its own shows the "changed elsewhere" banner.
+///
+/// Cookie auth like every page here, and a `404` to anyone but the owner. A
+/// bearer token does not open it. `by` is who wrote the newest revision, in
+/// the words the banner prints after "was saved by"; `null` only for a plan
+/// with no revision at all, which the migration's backfill rules out.
+///
+/// `no-store`: an answer from a cache would be a rev from the past, which is
+/// the one thing this route must never say.
+async fn plan_rev(
+    OptionalOwner(owner): OptionalOwner,
+    State(state): State<Arc<AppState>>,
+    Path((project, plan)): Path<(String, String)>,
+) -> Response {
+    let (Some(owner), Some(pid), Some(plid)) = (owner, path_id(&project), path_id(&plan)) else {
+        return not_found();
+    };
+    let plan = match db::try_get_blueprint_plan(&state.pool, pid, plid, owner).await {
+        Ok(Some(plan)) => plan,
+        Ok(None) => return not_found(),
+        Err(e) => {
+            tracing::error!("plan_rev: {e}");
+            return db_unavailable();
+        }
+    };
+    let by = saved_by(&state, pid, plid, owner).await;
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(serde_json::json!({ "rev": plan.rev, "by": by })),
+    )
+        .into_response()
+}
+
+/// Who wrote the plan's newest revision, as the banner words it.
+async fn saved_by(state: &AppState, pid: i64, plid: i64, owner: UserId) -> Option<String> {
+    db::latest_blueprint_author(&state.pool, pid, plid, owner)
+        .await
+        .map(|a| a.by())
+}
+
 /// The rev an `If-Match` header names: `14`, `"14"` or `W/"14"`. Anything
 /// else, `*` included, is no rev at all, and the save is refused with 428.
-fn if_match(headers: &HeaderMap) -> Option<i64> {
+pub(super) fn if_match(headers: &HeaderMap) -> Option<i64> {
     let raw = headers.get(header::IF_MATCH)?.to_str().ok()?.trim();
     let raw = raw.strip_prefix("W/").unwrap_or(raw);
     let raw = raw
@@ -480,11 +542,11 @@ fn if_match(headers: &HeaderMap) -> Option<i64> {
     raw.parse::<i64>().ok().filter(|n| *n > 0)
 }
 
-fn json_error(status: StatusCode, errors: Vec<String>) -> Response {
+pub(super) fn json_error(status: StatusCode, errors: Vec<String>) -> Response {
     (status, Json(serde_json::json!({ "errors": errors }))).into_response()
 }
 
-fn with_etag(status: StatusCode, rev: i64, body: serde_json::Value) -> Response {
+pub(super) fn with_etag(status: StatusCode, rev: i64, body: serde_json::Value) -> Response {
     (status, [(header::ETAG, format!("\"{rev}\""))], Json(body)).into_response()
 }
 
@@ -530,18 +592,183 @@ async fn save_plan(
         Err(errors) => return json_error(StatusCode::BAD_REQUEST, errors),
     };
     let summary = blueprint_doc::summarize(&doc);
-    match db::save_blueprint_plan(&state.pool, pid, plid, owner, text, if_rev).await {
+    let saved = db::save_blueprint_plan(
+        &state.pool,
+        pid,
+        plid,
+        owner,
+        text,
+        if_rev,
+        &BlueprintAuthor::Browser,
+    )
+    .await;
+    match saved {
         BlueprintSaveOutcome::Saved(rev) => with_etag(
             StatusCode::OK,
             rev,
             serde_json::json!({ "rev": rev, "summary": summary }),
         ),
-        BlueprintSaveOutcome::Stale(rev) => with_etag(
-            StatusCode::PRECONDITION_FAILED,
-            rev,
-            serde_json::json!({ "rev": rev, "errors": ["this plan changed elsewhere"] }),
-        ),
+        BlueprintSaveOutcome::Stale(rev) => stale(&state, pid, plid, owner, rev).await,
         BlueprintSaveOutcome::Missing => not_found(),
+        BlueprintSaveOutcome::Failed => db_unavailable(),
+    }
+}
+
+/// The `412` of a save or a revert that started from an old rev: the current
+/// rev, and who saved it, for the banner.
+async fn stale(state: &AppState, pid: i64, plid: i64, owner: UserId, rev: i64) -> Response {
+    let by = saved_by(state, pid, plid, owner).await;
+    with_etag(
+        StatusCode::PRECONDITION_FAILED,
+        rev,
+        serde_json::json!({ "rev": rev, "by": by, "errors": ["this plan changed elsewhere"] }),
+    )
+}
+
+// ── History: the revisions fragment and the revert ──────────────────────────
+
+/// The History tab: every revision of the plan, newest first. Rendered into
+/// the plan page, and on its own for the editor to swap in after a save.
+#[derive(Template)]
+#[template(path = "blueprint/partials/history.html")]
+struct HistoryTemplate {
+    rows: Vec<HistoryRow>,
+}
+
+struct HistoryRow {
+    rev: i64,
+    /// `browser`, the token's label, or `revert of rev 3`.
+    who: String,
+    /// An AI wrote it: the row carries the "AI" mark.
+    is_token: bool,
+    /// The newest row is the plan as it stands; there is nothing to revert to.
+    is_current: bool,
+    /// "14:02", or "13:40 – 14:02" for a run of browser saves, in UTC.
+    when: String,
+    counts: String,
+    has_problems: bool,
+    /// Where "Revert to this" POSTs.
+    revert_url: String,
+}
+
+/// `2026-11-28 14:02:11` as `2026-11-28 14:02`, and a run that spans more
+/// than a minute as `2026-11-28 13:40 – 14:02` (the second date is written
+/// out only when it differs). The stored times are UTC, and the page says so.
+fn history_when(created: &str, updated: &str) -> String {
+    let minute = |t: &str| t.get(..16).unwrap_or(t).to_string();
+    let (from, to) = (minute(created), minute(updated));
+    if from == to {
+        return to;
+    }
+    match (from.split_once(' '), to.split_once(' ')) {
+        (Some((d1, _)), Some((d2, t2))) if d1 == d2 => format!("{from} – {t2}"),
+        _ => format!("{from} – {to}"),
+    }
+}
+
+fn history_rows(pid: i64, plid: i64, revisions: Vec<BlueprintRevision>) -> Vec<HistoryRow> {
+    revisions
+        .into_iter()
+        .enumerate()
+        .map(|(i, r)| HistoryRow {
+            rev: r.rev,
+            who: r.author.label(),
+            is_token: r.author.is_token(),
+            is_current: i == 0,
+            when: history_when(&r.created_at, &r.updated_at),
+            counts: r.summary.line(),
+            has_problems: r.summary.dangling > 0 || r.summary.mismatch > 0,
+            revert_url: format!("/api/blueprints/{pid}/{plid}/revert/{}", r.rev),
+        })
+        .collect()
+}
+
+async fn history(state: &AppState, pid: i64, plid: i64, owner: UserId) -> HistoryTemplate {
+    HistoryTemplate {
+        rows: history_rows(
+            pid,
+            plid,
+            db::list_blueprint_revisions(&state.pool, pid, plid, owner).await,
+        ),
+    }
+}
+
+/// `GET /blueprints/{project}/{plan}/history`: the History tab on its own.
+/// A `404` to anyone but the owner, like the outline beside it.
+async fn history_fragment(
+    OptionalOwner(owner): OptionalOwner,
+    State(state): State<Arc<AppState>>,
+    Path((project, plan)): Path<(String, String)>,
+) -> Response {
+    let (Some(owner), Some(pid), Some(plid)) = (owner, path_id(&project), path_id(&plan)) else {
+        return not_found();
+    };
+    // The plan is looked up first: a plan with no revisions and a plan that
+    // is not the owner's must not both come back as an empty list.
+    if db::get_blueprint_plan(&state.pool, pid, plid, owner)
+        .await
+        .is_none()
+    {
+        return not_found();
+    }
+    Html(history(&state, pid, plid, owner).await.render().unwrap()).into_response()
+}
+
+/// `POST /api/blueprints/{project}/{plan}/revert/{rev}`: put an earlier
+/// revision's document back.
+///
+/// A revert is an ordinary write. It needs `If-Match` with the rev the tab is
+/// on (428 without), goes through the same compare-and-set as a save (412
+/// when the plan has moved, and nothing is written), and lands as a NEW rev
+/// whose payload is the old one. Nothing is rewound or deleted, so a revert
+/// is itself a revision and can be reverted.
+///
+/// The old payload is stored as it is, layout included: it was a valid plan
+/// when it was saved, and putting back exactly that is the point.
+async fn revert_plan(
+    RequireOwner(owner): RequireOwner,
+    State(state): State<Arc<AppState>>,
+    Path((project, plan, rev)): Path<(String, String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    let (Some(pid), Some(plid), Some(of_rev)) = (path_id(&project), path_id(&plan), path_id(&rev))
+    else {
+        return not_found();
+    };
+    let payload =
+        match db::get_blueprint_revision_payload(&state.pool, pid, plid, owner, of_rev).await {
+            Ok(Some(payload)) => payload,
+            Ok(None) => return not_found(),
+            Err(e) => {
+                tracing::error!("revert_plan: {e}");
+                return db_unavailable();
+            }
+        };
+    let Some(if_rev) = if_match(&headers) else {
+        return json_error(
+            StatusCode::PRECONDITION_REQUIRED,
+            vec!["send If-Match with the rev this tab is on".into()],
+        );
+    };
+    let saved = db::save_blueprint_plan(
+        &state.pool,
+        pid,
+        plid,
+        owner,
+        &payload,
+        if_rev,
+        &BlueprintAuthor::Revert { of_rev },
+    )
+    .await;
+    match saved {
+        BlueprintSaveOutcome::Saved(rev) => with_etag(
+            StatusCode::OK,
+            rev,
+            serde_json::json!({ "rev": rev, "reverted": of_rev }),
+        ),
+        BlueprintSaveOutcome::Stale(rev) => stale(&state, pid, plid, owner, rev).await,
+        BlueprintSaveOutcome::Missing => not_found(),
+        BlueprintSaveOutcome::Failed => db_unavailable(),
     }
 }
 
@@ -558,6 +785,15 @@ pub fn router() -> Router<Arc<AppState>> {
         .route(
             "/blueprints/{project}/{plan}/outline",
             get(outline_fragment),
+        )
+        .route("/blueprints/{project}/{plan}/rev", get(plan_rev))
+        .route(
+            "/blueprints/{project}/{plan}/history",
+            get(history_fragment),
+        )
+        .route(
+            "/api/blueprints/{project}/{plan}/revert/{rev}",
+            post(revert_plan),
         )
         .route(
             "/api/blueprints/{project}/{plan}",
@@ -740,6 +976,8 @@ mod tests {
             "bp-reload",
             "bp-inspector",
             "bp-outline-wrap",
+            "bp-history-wrap",
+            "bp-history-msg",
             "bp-pop",
             "bp-pop-name",
             "bp-pop-label",
@@ -755,6 +993,24 @@ mod tests {
                 "the plan page lost #{id}"
             );
         }
+        // The two fragments the editor fetches again after a save, each
+        // replaced by id, and the hooks the History tab's script reads.
+        const OUTLINE: &str = include_str!("../../templates/blueprint/partials/outline.html");
+        const HISTORY: &str = include_str!("../../templates/blueprint/partials/history.html");
+        for (id, fragment) in [("bp-outline", OUTLINE), ("bp-history", HISTORY)] {
+            assert!(APP.contains(&format!("'{id}'")), "app.js lost {id}");
+            assert!(fragment.contains(&format!(r#"id="{id}""#)), "no #{id}");
+        }
+        for (attr, read) in [
+            ("data-bp-revert=", "[data-bp-revert]"),
+            ("data-bp-revert-rev=", "dataset.bpRevertRev"),
+        ] {
+            assert!(HISTORY.contains(attr), "the history lost {attr}");
+            assert!(APP.contains(read), "app.js no longer reads {read}");
+        }
+        assert!(PLAN.contains(r#"data-bp-tab="history""#));
+        assert!(PLAN.contains("data-history="));
+        assert!(APP.contains("dataset.history"));
         for class in [
             "bp-viewport",
             "bp-stage",
@@ -1320,6 +1576,340 @@ mod tests {
         );
     }
 
+    /// The open tab's poll. It is a page route: the owner's cookie or a 404.
+    #[tokio::test]
+    async fn test_the_rev_route_answers_the_owner_and_is_404_to_everyone_else() {
+        let w = world().await;
+        let uri = format!("/blueprints/{}/{}/rev", w.pid, w.plid);
+        let resp = w.app.clone().oneshot(get(&uri, Some(OWNER))).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        // An answer from a cache would be a rev from the past.
+        assert_eq!(resp.headers()["cache-control"], "no-store");
+        let (_, _, body) = send(&w.app, get(&uri, Some(OWNER))).await;
+        // `by` is who wrote the newest revision: the plan was made in the
+        // browser, so that is the editor.
+        assert_eq!(
+            json(&body),
+            serde_json::json!({ "rev": 1, "by": "the editor in another tab" })
+        );
+
+        // It follows a save.
+        let save = format!("/api/blueprints/{}/{}", w.pid, w.plid);
+        let (status, _, _) = send(
+            &w.app,
+            put(&save, Some(OWNER), Some("1"), blueprint_doc::EMPTY_PLAN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, _, body) = send(&w.app, get(&uri, Some(OWNER))).await;
+        assert_eq!(json(&body)["rev"], 2);
+        // An AI's write and a revert are each named for what they are.
+        let ai = BlueprintAuthor::Token {
+            id: 1,
+            label: "claude-laptop".into(),
+        };
+        db::save_blueprint_plan(&w.pool, w.pid, w.plid, w.owner, DEMO_PLAN, 2, &ai).await;
+        let (_, _, body) = send(&w.app, get(&uri, Some(OWNER))).await;
+        assert_eq!(
+            json(&body),
+            serde_json::json!({ "rev": 3, "by": "the AI token claude-laptop" })
+        );
+        let revert = BlueprintAuthor::Revert { of_rev: 2 };
+        db::save_blueprint_plan(&w.pool, w.pid, w.plid, w.owner, DEMO_PLAN, 3, &revert).await;
+        let (_, _, body) = send(&w.app, get(&uri, Some(OWNER))).await;
+        assert_eq!(json(&body)["by"], "a revert to rev 2");
+
+        // Signed out, a granted admin, a member: a 404 with nothing in it,
+        // never a redirect to the login page.
+        for cookie in [None, Some(ADMIN), Some(MEMBER)] {
+            let (status, location, body) = send(&w.app, get(&uri, cookie)).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{cookie:?}");
+            assert_eq!((location.as_str(), body.as_str()), ("", ""), "{cookie:?}");
+        }
+        // The owner, at a plan that is not there, or an id that is no id.
+        for wrong in [
+            format!("/blueprints/{}/999999/rev", w.pid),
+            format!("/blueprints/999999/{}/rev", w.plid),
+            "/blueprints/abc/1/rev".to_string(),
+        ] {
+            let (status, _, _) = send(&w.app, get(&wrong, Some(OWNER))).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{wrong}");
+        }
+        // The plan page tells the editor where to ask.
+        let page = format!("/blueprints/{}/{}", w.pid, w.plid);
+        let (_, _, body) = send(&w.app, get(&page, Some(OWNER))).await;
+        assert!(body.contains(&format!(r#"data-rev-url="{uri}""#)));
+    }
+
+    // ── History and revert ──────────────────────────────────────────────────
+
+    /// A world whose plan has three revisions: made in the browser (rev 1,
+    /// the demo), then an AI's write (rev 2, empty), then another (rev 3).
+    async fn world_with_history() -> World {
+        let w = world().await;
+        let ai = BlueprintAuthor::Token {
+            id: 1,
+            label: "claude-laptop".into(),
+        };
+        for (rev, text) in [(1, blueprint_doc::EMPTY_PLAN), (2, ONE_MACHINE)] {
+            let saved =
+                db::save_blueprint_plan(&w.pool, w.pid, w.plid, w.owner, text, rev, &ai).await;
+            assert_eq!(saved, BlueprintSaveOutcome::Saved(rev + 1));
+        }
+        w
+    }
+
+    const ONE_MACHINE: &str = r#"{"v":1,"root":"main","graphs":{"main":{"nodes":{"m":{"kind":"machine","out":{"z":"T"}}},"wires":[]}},"layout":{"main/m":[2,3]}}"#;
+
+    fn revert(w: &World, rev: i64, cookie: Option<&str>, if_match: Option<&str>) -> Request<Body> {
+        let uri = format!("/api/blueprints/{}/{}/revert/{rev}", w.pid, w.plid);
+        let mut b = Request::builder().method("POST").uri(uri);
+        if let Some(c) = cookie {
+            b = b.header("cookie", c);
+        }
+        if let Some(m) = if_match {
+            b = b.header("if-match", m);
+        }
+        b.body(Body::empty()).unwrap()
+    }
+
+    async fn stored(w: &World) -> (i64, String) {
+        let plan = db::get_blueprint_plan(&w.pool, w.pid, w.plid, w.owner)
+            .await
+            .unwrap();
+        (plan.rev, plan.payload)
+    }
+
+    /// The History tab: each revision with when, who, its counts and a way
+    /// back to it. The newest row is the plan as it stands and has no button.
+    #[tokio::test]
+    async fn test_the_history_lists_every_revision_newest_first() {
+        let w = world_with_history().await;
+        let uri = format!("/blueprints/{}/{}/history", w.pid, w.plid);
+        let (status, _, html) = send(&w.app, get(&uri, Some(OWNER))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(html.contains(r#"id="bp-history""#));
+        assert!(html.contains("3 revisions"));
+        let at = |needle: &str| html.find(needle).unwrap_or_else(|| panic!("no {needle}"));
+        assert!(at("rev 3") < at("rev 2") && at("rev 2") < at("rev 1"));
+        assert_eq!(html.matches("claude-laptop").count(), 2);
+        assert!(html.contains(">browser<"));
+        assert!(html.contains("1 machine · 0 wires · 0 dangling · 0 mismatch"));
+        assert!(html.contains("11 machines · 14 wires · 1 dangling · 1 mismatch"));
+        // Revert buttons for the two earlier revisions, none for the current.
+        assert_eq!(html.matches("Revert to this").count(), 2);
+        assert!(html.contains("the plan as it stands"));
+        for rev in [1, 2] {
+            let url = format!(
+                r#"data-bp-revert="/api/blueprints/{}/{}/revert/{rev}""#,
+                w.pid, w.plid
+            );
+            assert!(html.contains(&url), "{url}");
+        }
+        assert!(!html.contains("/revert/3\""));
+
+        // The plan page carries the same list in its third tab, and tells the
+        // editor where to fetch it again.
+        let page = format!("/blueprints/{}/{}", w.pid, w.plid);
+        let (_, _, body) = send(&w.app, get(&page, Some(OWNER))).await;
+        assert!(body.contains(r#"data-bp-tab="history""#));
+        assert!(body.contains(&format!(r#"data-history="{uri}""#)));
+        assert!(body.contains("3 revisions"));
+        assert_eq!(body.matches("Revert to this").count(), 2);
+    }
+
+    /// A token's label is free text the owner typed; the history escapes it.
+    #[tokio::test]
+    async fn test_a_token_label_is_escaped_in_the_history() {
+        let w = world().await;
+        let ai = BlueprintAuthor::Token {
+            id: 1,
+            label: "<script>alert(1)</script>".into(),
+        };
+        db::save_blueprint_plan(&w.pool, w.pid, w.plid, w.owner, DEMO_PLAN, 1, &ai).await;
+        let uri = format!("/blueprints/{}/{}/history", w.pid, w.plid);
+        let (_, _, html) = send(&w.app, get(&uri, Some(OWNER))).await;
+        assert!(html.contains("&lt;script&gt;") || html.contains("&#60;script&#62;"));
+        assert!(!html.contains("<script>alert"));
+    }
+
+    /// The history is a page route: the owner's cookie or a 404, and a plan
+    /// that is not the owner's has no history to show.
+    #[tokio::test]
+    async fn test_the_history_is_404_to_everyone_but_the_owner() {
+        let w = world_with_history().await;
+        let uri = format!("/blueprints/{}/{}/history", w.pid, w.plid);
+        let (status, _, _) = send(&w.app, get(&uri, Some(OWNER))).await;
+        assert_eq!(status, StatusCode::OK, "the positive control");
+
+        for cookie in [None, Some(ADMIN), Some(MEMBER)] {
+            let (status, location, body) = send(&w.app, get(&uri, cookie)).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{cookie:?}");
+            assert_eq!((location.as_str(), body.as_str()), ("", ""), "{cookie:?}");
+        }
+        // Another user's plan, even to the owner: not an empty list, a 404.
+        let sam = db::get_session(&w.pool, "member-sess").await.unwrap();
+        let sam = UserId(sam.user_id);
+        let BlueprintNameOutcome::Done(theirs) =
+            db::create_blueprint_project(&w.pool, sam, "theirs").await
+        else {
+            panic!()
+        };
+        let BlueprintNameOutcome::Done(their_plan) =
+            db::create_blueprint_plan(&w.pool, theirs, sam, "secret", DEMO_PLAN).await
+        else {
+            panic!()
+        };
+        for wrong in [
+            format!("/blueprints/{theirs}/{their_plan}/history"),
+            format!("/blueprints/{}/{their_plan}/history", w.pid),
+            format!("/blueprints/{}/999999/history", w.pid),
+            format!("/blueprints/999999/{}/history", w.plid),
+            "/blueprints/abc/1/history".to_string(),
+        ] {
+            let (status, _, body) = send(&w.app, get(&wrong, Some(OWNER))).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{wrong}");
+            assert_eq!(body, "", "{wrong}");
+        }
+    }
+
+    /// Revert is an ordinary write: it lands as a new rev holding the old
+    /// payload byte for byte, the history names it, and it can be reverted.
+    #[tokio::test]
+    async fn test_a_revert_lands_as_a_new_rev_and_can_itself_be_reverted() {
+        let w = world_with_history().await;
+        assert_eq!(stored(&w).await, (3, ONE_MACHINE.to_string()));
+
+        // Back to rev 1, the demo.
+        let resp = w
+            .app
+            .clone()
+            .oneshot(revert(&w, 1, Some(OWNER), Some(r#""3""#)))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()["etag"], r#""4""#);
+        assert_eq!(stored(&w).await, (4, DEMO_PLAN.to_string()));
+        let history = format!("/blueprints/{}/{}/history", w.pid, w.plid);
+        let (_, _, html) = send(&w.app, get(&history, Some(OWNER))).await;
+        assert!(html.contains("4 revisions"));
+        assert!(html.contains("revert of rev 1"));
+        // Nothing was rewound: revs 1 to 3 are all still there to go back to.
+        assert_eq!(html.matches("Revert to this").count(), 3);
+
+        // Revert the revert: back to what rev 3 held.
+        let (status, _, body) = send(&w.app, revert(&w, 3, Some(OWNER), Some("4"))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json(&body), serde_json::json!({ "rev": 5, "reverted": 3 }));
+        assert_eq!(stored(&w).await, (5, ONE_MACHINE.to_string()));
+        let (_, _, html) = send(&w.app, get(&history, Some(OWNER))).await;
+        assert!(html.contains("revert of rev 3") && html.contains("revert of rev 1"));
+        // And the poll names it.
+        let rev_uri = format!("/blueprints/{}/{}/rev", w.pid, w.plid);
+        let (_, _, body) = send(&w.app, get(&rev_uri, Some(OWNER))).await;
+        assert_eq!(
+            json(&body),
+            serde_json::json!({ "rev": 5, "by": "a revert to rev 3" })
+        );
+    }
+
+    /// A revert needs `If-Match` (428), is refused on a stale rev (412, with
+    /// the current rev and who saved it), and an unknown revision is a 404.
+    /// None of them writes anything.
+    #[tokio::test]
+    async fn test_a_revert_without_the_current_rev_is_refused_and_changes_nothing() {
+        let w = world_with_history().await;
+        let before = db::list_blueprint_revisions(&w.pool, w.pid, w.plid, w.owner)
+            .await
+            .len();
+
+        for missing in [None, Some("*"), Some("abc")] {
+            let (status, _, _) = send(&w.app, revert(&w, 1, Some(OWNER), missing)).await;
+            assert_eq!(status, StatusCode::PRECONDITION_REQUIRED, "{missing:?}");
+        }
+        let resp = w
+            .app
+            .clone()
+            .oneshot(revert(&w, 1, Some(OWNER), Some("2")))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::PRECONDITION_FAILED);
+        assert_eq!(resp.headers()["etag"], r#""3""#);
+        let (_, _, body) = send(&w.app, revert(&w, 1, Some(OWNER), Some("2"))).await;
+        assert_eq!(json(&body)["rev"], 3);
+        assert_eq!(json(&body)["by"], "the AI token claude-laptop");
+        // A rev the plan has no revision at, an id that is no id, a plan that
+        // is not there.
+        for (rev, plan) in [(9, w.plid), (0, w.plid), (1, 999_999)] {
+            let uri = format!("/api/blueprints/{}/{plan}/revert/{rev}", w.pid);
+            let req = Request::builder()
+                .method("POST")
+                .uri(&uri)
+                .header("cookie", OWNER)
+                .header("if-match", "3")
+                .body(Body::empty())
+                .unwrap();
+            let (status, _, _) = send(&w.app, req).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");
+        }
+
+        assert_eq!(stored(&w).await, (3, ONE_MACHINE.to_string()));
+        let after = db::list_blueprint_revisions(&w.pool, w.pid, w.plid, w.owner)
+            .await
+            .len();
+        assert_eq!(after, before);
+    }
+
+    /// The browser's own stale save names who got there first, for the banner.
+    #[tokio::test]
+    async fn test_a_stale_save_says_who_saved_first() {
+        let w = world_with_history().await;
+        let uri = format!("/api/blueprints/{}/{}", w.pid, w.plid);
+        let (status, _, body) = send(
+            &w.app,
+            put(&uri, Some(OWNER), Some("1"), blueprint_doc::EMPTY_PLAN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::PRECONDITION_FAILED);
+        assert_eq!(json(&body)["rev"], 3);
+        assert_eq!(json(&body)["by"], "the AI token claude-laptop");
+    }
+
+    /// Revert is the owner's alone: signed out is sent to log in, a member
+    /// and a granted admin get the 404, and the plan is untouched.
+    #[tokio::test]
+    async fn test_a_revert_is_refused_to_everyone_but_the_owner() {
+        let w = world_with_history().await;
+        let (status, location, _) = send(&w.app, revert(&w, 1, None, Some("3"))).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(location, "/admin/login");
+        for cookie in [ADMIN, MEMBER] {
+            let (status, _, _) = send(&w.app, revert(&w, 1, Some(cookie), Some("3"))).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{cookie}");
+        }
+        assert_eq!(stored(&w).await, (3, ONE_MACHINE.to_string()));
+
+        // The positive control: the same request, as the owner, lands.
+        let (status, _, _) = send(&w.app, revert(&w, 1, Some(OWNER), Some("3"))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(stored(&w).await.0, 4);
+    }
+
+    #[test]
+    fn test_history_when_shows_a_moment_or_a_run() {
+        let at = "2026-11-28 14:02:11";
+        assert_eq!(history_when(at, at), "2026-11-28 14:02");
+        assert_eq!(history_when(at, "2026-11-28 14:02:55"), "2026-11-28 14:02");
+        assert_eq!(
+            history_when("2026-11-28 13:40:00", at),
+            "2026-11-28 13:40 – 14:02"
+        );
+        assert_eq!(
+            history_when("2026-11-27 23:58:00", "2026-11-28 00:03:00"),
+            "2026-11-27 23:58 – 2026-11-28 00:03"
+        );
+    }
+
     #[test]
     fn test_if_match_reads_bare_quoted_and_weak_revs() {
         let h = |v: &str| {
@@ -1409,6 +1999,46 @@ mod tests {
         );
         let (status, _, _) = send(&w.app, get(&format!("{page}/outline"), Some(OWNER))).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    /// A save or a revert the database refuses is `503`, "try again", which
+    /// the editor retries. Never the `404` that reads as "the plan is gone".
+    #[tokio::test]
+    async fn test_a_save_or_revert_the_database_refuses_is_a_503() {
+        let w = world().await;
+        let uri = format!("/api/blueprints/{}/{}", w.pid, w.plid);
+        // A browser save may update its run's revision row rather than add
+        // one, so both are refused.
+        for on in ["INSERT", "UPDATE"] {
+            sqlx::query(&format!(
+                "CREATE TRIGGER no_revision_{on} BEFORE {on} ON blueprint_revisions
+                 BEGIN SELECT RAISE(ABORT, 'refused for the test'); END"
+            ))
+            .execute(&w.pool)
+            .await
+            .unwrap();
+        }
+        let resp = w
+            .app
+            .clone()
+            .oneshot(put(&uri, Some(OWNER), Some("1"), blueprint_doc::EMPTY_PLAN))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(resp.headers()["retry-after"], "5");
+        let revert = Request::builder()
+            .method("POST")
+            .uri(format!("{uri}/revert/1"))
+            .header("cookie", OWNER)
+            .header("if-match", "1")
+            .body(Body::empty())
+            .unwrap();
+        let (status, _, _) = send(&w.app, revert).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        let plan = db::get_blueprint_plan(&w.pool, w.pid, w.plid, w.owner)
+            .await
+            .unwrap();
+        assert_eq!(plan.rev, 1, "nothing was written");
     }
 
     // ── Deeply nested input ─────────────────────────────────────────────────
