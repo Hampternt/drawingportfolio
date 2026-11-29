@@ -327,11 +327,11 @@ clippy from clean are unconfirmed on this head.
 **Left to do, in order:**
 
 1. The review this plan requires (Guidelines, "Review before the full
-   gate"), with its findings fixed. Not started.
-2. The smoke load in a real browser. Nothing built here has been opened in
-   one: the token panel (layout, Copy, the boosted mint keeping the token out
-   of htmx's history), the History tab, the revert click, and the banner's
-   three wordings.
+   gate"): **done 2026-11-29**, 27 findings confirmed. Their fixes have their
+   own plan, `docs/manifests/2026-11-29-blueprints-review-fixes.md`.
+2. The smoke load in a real browser: **done 2026-11-29** in headless
+   Chrome. It passed, and found one layout bug (the token list widened the
+   page on a phone), fixed in `c6cb152`.
 3. The repo ritual still open: the test count in `CLAUDE.md` and
    `WORKSPACE_TESTS` in `/docs` (both still say 1375), and `/docs`' wording
    where it describes Blueprints.
