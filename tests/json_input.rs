@@ -4,33 +4,41 @@
 //! The module's rule (its doc comment says why) holds only while nothing
 //! reads a `Value` another way, and a new route that does compiles and
 //! passes every other test. So this sweeps the non-test code of `src/` and
-//! `drinkinggame/src/` for the ways that happen:
+//! `drinkinggame/src/` for the ways that happen. `Value` here also means
+//! `RawValue` and sqlx's alias for it, `JsonValue`.
 //!
 //! - `Value::deserialize(…)`, or `<Value as Deserialize>`;
-//! - `serde_json::from_str` / `from_slice` / `from_reader` / `from_value`
-//!   into a type that names `Value`, by turbofish or by a `let` annotation;
-//! - an extractor of one: `Json<Value>`, `Form<…Value…>`, `Query<…Value…>`;
-//! - a field or variant naming `Value` (or `RawValue`) in a type that derives
-//!   `Deserialize`, without `deserialize_with = "crate::safe_json::…"` in
-//!   its attributes;
+//! - a reader (`from_str`, `from_slice`, `from_reader`, `from_value`,
+//!   `from_bytes`, `parse`, `into_iter`, `deserialize`) whose turbofish names
+//!   `Value`;
+//! - a statement that calls a reader and names `Value` anywhere else: a
+//!   `let` annotation, a pattern (`if let Ok(Value::Object(m)) = …`),
+//!   `Value::from_str(…)`;
+//! - a reader call in a function that returns a type naming `Value`;
+//! - an extractor of one: `Json<…Value…>`, `Json::<…>`, `Form<…>`,
+//!   `Query<…>`;
+//! - a field or variant naming `Value` in a type that derives `Deserialize`,
+//!   without `deserialize_with = "crate::safe_json::…"` among its own
+//!   attributes, however rustfmt wraps those;
 //! - a `type` alias of a type naming `Value`, or `use … Value as …`, which
 //!   would hide the name from the checks above.
 //!
 //! It reads source text, not types, so it cannot see through every
-//! indirection (a generic that is later instantiated with `Value`, say). It
-//! catches the shapes this code base writes. Code inside `#[cfg(test)]` is
-//! skipped: tests parse their own fixtures and the answers routes give.
+//! indirection: a parse whose type is inferred only from the argument it is
+//! passed to, or a generic later instantiated with `Value`. Code inside
+//! `#[cfg(test)]` is skipped: tests parse their own fixtures and the answers
+//! routes give.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// `src` with every string, char literal and comment blanked to spaces,
-/// keeping line breaks, so a column in it is a column in `src`.
-fn blank(src: &str) -> String {
+/// `src` with every comment blanked to spaces and, unless `keep_strings`,
+/// every string and char literal's contents too. Line breaks are kept, so a
+/// line and column in it are a line and column in `src`.
+fn blank(src: &str, keep_strings: bool) -> String {
     let c: Vec<char> = src.chars().collect();
-    let mut out: Vec<char> = c.clone();
-    let mut i = 0;
     let n = c.len();
+    let mut out = c.clone();
     let wipe = |out: &mut Vec<char>, from: usize, to: usize| {
         for ch in out.iter_mut().take(to.min(n)).skip(from) {
             if *ch != '\n' {
@@ -38,6 +46,7 @@ fn blank(src: &str) -> String {
             }
         }
     };
+    let mut i = 0;
     while i < n {
         match c[i] {
             '/' if i + 1 < n && c[i + 1] == '/' => {
@@ -78,14 +87,15 @@ fn blank(src: &str) -> String {
                 if j < n && c[j] == '"' {
                     let start = j + 1;
                     let mut k = start;
-                    'scan: while k < n {
-                        if c[k] == '"' && (0..hashes).all(|h| k + 1 + h < n && c[k + 1 + h] == '#')
-                        {
-                            break 'scan;
-                        }
+                    while k < n
+                        && !(c[k] == '"'
+                            && (0..hashes).all(|h| k + 1 + h < n && c[k + 1 + h] == '#'))
+                    {
                         k += 1;
                     }
-                    wipe(&mut out, start, k);
+                    if !keep_strings {
+                        wipe(&mut out, start, k);
+                    }
                     i = k + 1 + hashes;
                 } else {
                     i += 1;
@@ -99,7 +109,9 @@ fn blank(src: &str) -> String {
                     }
                     j += 1;
                 }
-                wipe(&mut out, i + 1, j);
+                if !keep_strings {
+                    wipe(&mut out, i + 1, j);
+                }
                 i = j + 1;
             }
             '\'' => {
@@ -109,10 +121,14 @@ fn blank(src: &str) -> String {
                     while j < n && c[j] != '\'' {
                         j += 1;
                     }
-                    wipe(&mut out, i + 1, j);
+                    if !keep_strings {
+                        wipe(&mut out, i + 1, j);
+                    }
                     i = j + 1;
                 } else if i + 2 < n && c[i + 2] == '\'' {
-                    wipe(&mut out, i + 1, i + 2);
+                    if !keep_strings {
+                        wipe(&mut out, i + 1, i + 2);
+                    }
                     i += 3;
                 } else {
                     i += 1;
@@ -126,6 +142,10 @@ fn blank(src: &str) -> String {
 
 fn is_ident(ch: char) -> bool {
     ch.is_alphanumeric() || ch == '_'
+}
+
+fn squash(s: &str) -> String {
+    s.chars().filter(|c| !c.is_whitespace()).collect()
 }
 
 /// Whether `word` appears in `text` as a whole identifier.
@@ -145,69 +165,156 @@ fn has_word(text: &str, word: &str) -> bool {
 }
 
 fn names_value(text: &str) -> bool {
-    has_word(text, "Value") || has_word(text, "RawValue")
+    ["Value", "RawValue", "JsonValue"]
+        .iter()
+        .any(|w| has_word(text, w))
 }
 
-/// The lines of `blanked` that are not inside an item marked
-/// `#[cfg(test)]`, as (1-based line number, blanked line).
-fn non_test_lines(blanked: &str) -> Vec<(usize, &str)> {
-    let lines: Vec<&str> = blanked.lines().collect();
+/// The readers a `Value` could come out of.
+const READERS: [&str; 8] = [
+    "from_str",
+    "from_slice",
+    "from_reader",
+    "from_value",
+    "from_bytes",
+    "parse",
+    "into_iter",
+    "deserialize",
+];
+
+/// Whether `sq` (squashed) calls a reader, with or without a turbofish.
+fn calls_a_reader(sq: &str) -> bool {
+    READERS.iter().any(|r| {
+        let mut from = 0;
+        while let Some(at) = sq[from..].find(r) {
+            let start = from + at;
+            let end = start + r.len();
+            let before = sq[..start].chars().next_back();
+            let after = &sq[end..];
+            if !before.is_some_and(is_ident) && (after.starts_with('(') || after.starts_with("::<"))
+            {
+                return true;
+            }
+            from = end;
+        }
+        false
+    })
+}
+
+/// The text inside the `<…>` that starts at `start`, angle brackets matched.
+fn generic_args(sq: &str, start: usize) -> &str {
+    let mut level = 1;
+    for (k, ch) in sq[start..].char_indices() {
+        match ch {
+            '<' => level += 1,
+            '>' => level -= 1,
+            _ => {}
+        }
+        if level == 0 {
+            return &sq[start..start + k];
+        }
+    }
+    &sq[start..]
+}
+
+/// Whether the line at `i` of `blanked` opens an item marked
+/// `#[cfg(test)]`, and if so the index of the line after that item.
+fn skip_test_item(lines: &[&str], i: usize) -> Option<usize> {
+    if !squash(lines[i]).starts_with("#[cfg(test)]") {
+        return None;
+    }
+    let (mut level, mut opened) = (0i32, false);
+    let mut j = i + 1;
+    while j < lines.len() {
+        for ch in lines[j].chars() {
+            match ch {
+                '{' => {
+                    level += 1;
+                    opened = true;
+                }
+                '}' => level -= 1,
+                _ => {}
+            }
+        }
+        let done = (opened && level <= 0) || (!opened && lines[j].trim_end().ends_with(';'));
+        j += 1;
+        if done {
+            break;
+        }
+    }
+    Some(j)
+}
+
+/// One line of non-test code: its number, its text with strings and
+/// comments blanked, and its text with only comments blanked.
+struct Line<'a> {
+    no: usize,
+    code: &'a str,
+    text: &'a str,
+}
+
+fn non_test_lines<'a>(code: &'a str, text: &'a str) -> Vec<Line<'a>> {
+    let code: Vec<&str> = code.lines().collect();
+    let text: Vec<&str> = text.lines().collect();
     let mut keep = Vec::new();
     let mut i = 0;
-    while i < lines.len() {
-        let squashed: String = lines[i].chars().filter(|c| !c.is_whitespace()).collect();
-        if squashed.starts_with("#[cfg(test)]") {
-            // Skip the item it marks: up to the brace that closes it, or the
-            // `;` that ends it if it opens none.
-            let mut level = 0i32;
-            let mut opened = false;
-            let mut j = i + 1;
-            while j < lines.len() {
-                for ch in lines[j].chars() {
-                    match ch {
-                        '{' => {
-                            level += 1;
-                            opened = true;
-                        }
-                        '}' => level -= 1,
-                        _ => {}
-                    }
-                }
-                let done =
-                    (opened && level <= 0) || (!opened && lines[j].trim_end().ends_with(';'));
-                j += 1;
-                if done {
-                    break;
-                }
-            }
-            i = j;
+    while i < code.len() {
+        if let Some(next) = skip_test_item(&code, i) {
+            i = next;
             continue;
         }
-        keep.push((i + 1, lines[i]));
+        keep.push(Line {
+            no: i + 1,
+            code: code[i],
+            text: text[i],
+        });
         i += 1;
     }
     keep
 }
 
+/// Lines joined into statements: up to a line that ends in `;`, `{` or `}`.
+/// Each is (first line's number, squashed code, the `{` minus `}` it holds).
+fn statements(lines: &[Line]) -> Vec<(usize, String, i32)> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut first = 0;
+    for l in lines {
+        let sq = squash(l.code);
+        if sq.is_empty() {
+            continue;
+        }
+        if cur.is_empty() {
+            first = l.no;
+        }
+        cur.push_str(&sq);
+        if sq.ends_with(';') || sq.ends_with('{') || sq.ends_with('}') {
+            let braces = cur.matches('{').count() as i32 - cur.matches('}').count() as i32;
+            out.push((first, std::mem::take(&mut cur), braces));
+        }
+    }
+    if !cur.is_empty() {
+        let braces = cur.matches('{').count() as i32 - cur.matches('}').count() as i32;
+        out.push((first, cur, braces));
+    }
+    out
+}
+
 /// Every place in one file's source that reads a `Value` without the module.
 fn offences(src: &str) -> Vec<String> {
-    let blanked = blank(src);
-    let original: Vec<&str> = src.lines().collect();
-    let lines = non_test_lines(&blanked);
+    let code = blank(src, false);
+    let text = blank(src, true);
+    let lines = non_test_lines(&code, &text);
     let mut found = Vec::new();
     let mut flag = |line: usize, why: &str| found.push(format!("line {line}: {why}"));
 
-    // Line by line. A `let` is read up to its `;`, which rustfmt often puts
-    // a line or two further down.
-    for (at, &(no, line)) in lines.iter().enumerate() {
-        let mut sq: String = line.chars().filter(|c| !c.is_whitespace()).collect();
-        if sq.starts_with("let") {
-            for &(_, next) in lines.iter().skip(at + 1).take(6) {
-                if sq.contains(';') {
-                    break;
-                }
-                sq.extend(next.chars().filter(|c| !c.is_whitespace()));
-            }
+    // Statement by statement.
+    let mut returns_value_until: Option<i32> = None;
+    let mut level = 0i32;
+    for (no, sq, braces) in statements(&lines) {
+        if sq.contains("safe_json::") {
+            level += braces;
+            continue;
         }
         if sq.contains("Value::deserialize(") || sq.contains("ValueasDeserialize") {
             flag(
@@ -215,48 +322,63 @@ fn offences(src: &str) -> Vec<String> {
                 "Value::deserialize: read it through crate::safe_json::value",
             );
         }
-        for f in ["from_str", "from_slice", "from_reader", "from_value"] {
-            let fish = format!("{f}::<");
-            if let Some(at) = sq.find(&fish) {
-                if names_value(&sq[at + fish.len()..]) {
-                    flag(
-                        no,
-                        "serde_json::from_* into a Value: use crate::safe_json::from_str",
-                    );
+        for r in READERS {
+            let fish = format!("{r}::<");
+            let mut from = 0;
+            while let Some(at) = sq[from..].find(&fish) {
+                let start = from + at + fish.len();
+                if names_value(generic_args(&sq, start)) {
+                    flag(no, "a reader into a Value: use crate::safe_json::from_str");
                 }
+                from = start;
             }
-            let call = format!("{f}(");
-            if let (Some(colon), Some(eq)) = (sq.find(':'), sq.find('=')) {
-                if sq.starts_with("let")
-                    && colon < eq
-                    && names_value(&sq[colon..eq])
-                    && sq[eq..].contains(&call)
-                {
-                    flag(
-                        no,
-                        "a Value read with serde_json::from_*: use crate::safe_json::from_str",
-                    );
+        }
+        // A reader in the same statement as the name: a `let` annotation, a
+        // pattern, `Value::from_str`. Signatures and items are not reads.
+        let is_item = [
+            "fn",
+            "pubfn",
+            "asyncfn",
+            "pubasyncfn",
+            "pub(crate)fn",
+            "struct",
+            "enum",
+            "impl",
+        ]
+        .iter()
+        .any(|k| sq.starts_with(k));
+        if !is_item && calls_a_reader(&sq) && names_value(&sq) {
+            flag(
+                no,
+                "a Value read without safe_json: use crate::safe_json::from_str",
+            );
+        }
+        // A reader in a function that returns a Value.
+        if let Some(until) = returns_value_until {
+            if level > until && !is_item && calls_a_reader(&sq) {
+                flag(
+                    no,
+                    "a reader in a function returning a Value: use crate::safe_json",
+                );
+            }
+        }
+        if is_item && sq.contains("fn") {
+            if let Some(arrow) = sq.find("->") {
+                if names_value(&sq[arrow..]) && sq.ends_with('{') {
+                    returns_value_until = Some(level);
                 }
             }
         }
-        for ex in ["Json<", "Form<", "Query<"] {
+        level += braces;
+        if returns_value_until.is_some_and(|u| level <= u) {
+            returns_value_until = None;
+        }
+        for ex in ["Json<", "Json::<", "Form<", "Query<"] {
             let mut from = 0;
             while let Some(at) = sq[from..].find(ex) {
                 let start = from + at + ex.len();
-                let mut level = 1;
-                let mut end = start;
-                for (k, ch) in sq[start..].char_indices() {
-                    match ch {
-                        '<' => level += 1,
-                        '>' => level -= 1,
-                        _ => {}
-                    }
-                    if level == 0 {
-                        end = start + k;
-                        break;
-                    }
-                }
-                if end > start && names_value(&sq[start..end]) {
+                let before = sq[..from + at].chars().next_back();
+                if !before.is_some_and(is_ident) && names_value(generic_args(&sq, start)) {
                     flag(
                         no,
                         "an extractor of a Value: give it a struct read through crate::safe_json",
@@ -272,68 +394,119 @@ fn offences(src: &str) -> Vec<String> {
                 }
             }
         }
-        if sq.starts_with("use") && (sq.contains("Valueas") || sq.contains("RawValueas")) {
+        if sq.starts_with("use")
+            && ["Valueas", "RawValueas", "JsonValueas"]
+                .iter()
+                .any(|w| sq.contains(w))
+        {
             flag(no, "a renamed Value hides it from this guard");
         }
     }
 
-    // Types that derive Deserialize.
+    // Types that derive Deserialize. Attributes are read whole, by their
+    // square brackets, however many lines rustfmt spreads one over.
     let mut k = 0;
+    let mut attrs = String::new();
     while k < lines.len() {
-        let (_, line) = lines[k];
-        let sq: String = line.chars().filter(|c| !c.is_whitespace()).collect();
-        let derives = sq.starts_with("#[derive(") && has_word(&sq, "Deserialize");
-        k += 1;
-        if !derives {
+        let sq = squash(lines[k].code);
+        if sq.starts_with("#[") {
+            let (attr, next) = attribute(&lines, k);
+            attrs.push_str(&attr);
+            k = next;
             continue;
         }
-        // Find the item's first line, then walk its body.
-        while k < lines.len() && lines[k].1.trim_start().starts_with("#[") {
+        let derives = squash(&attrs).contains("derive(") && has_word(&attrs, "Deserialize");
+        attrs.clear();
+        let is_type = [
+            "struct",
+            "pubstruct",
+            "pub(crate)struct",
+            "enum",
+            "pubenum",
+            "pub(crate)enum",
+        ]
+        .iter()
+        .any(|kw| sq.starts_with(kw));
+        if !(derives && is_type) {
             k += 1;
+            continue;
         }
-        let mut level = 0i32;
-        let mut opened = false;
-        let mut attrs = String::new();
-        while k < lines.len() {
-            let (no, line) = lines[k];
-            let text = line.trim_start();
-            let starts_at_body = opened && level >= 1;
-            for ch in line.chars() {
+        // A tuple struct or a one-line item: its fields are on this line.
+        let header = lines[k].code;
+        if let Some(at) = header.find('(') {
+            if names_value(&header[at..]) {
+                flag(lines[k].no, "a Deserialize type with a Value in it: add deserialize_with = \"crate::safe_json::value\"");
+            }
+        }
+        if sq.ends_with(';') {
+            k += 1;
+            continue;
+        }
+        // The body, one field or variant at a time.
+        let mut level = sq.matches('{').count() as i32 - sq.matches('}').count() as i32;
+        let mut field = String::new();
+        let mut field_attrs = String::new();
+        let mut field_no = 0;
+        k += 1;
+        while k < lines.len() && level > 0 {
+            let fsq = squash(lines[k].code);
+            if fsq.starts_with("#[") {
+                let (attr, next) = attribute(&lines, k);
+                field_attrs.push_str(&attr);
+                k = next;
+                continue;
+            }
+            if !fsq.is_empty() {
+                if field.is_empty() {
+                    field_no = lines[k].no;
+                }
+                field.push_str(&fsq);
+            }
+            for ch in fsq.chars() {
                 match ch {
-                    '{' | '(' => {
-                        level += 1;
-                        opened = true;
-                    }
+                    '{' | '(' => level += 1,
                     '}' | ')' => level -= 1,
                     _ => {}
                 }
             }
-            if text.starts_with("#[") {
-                // The original text, whose strings name the helper.
-                attrs.push_str(original[no - 1]);
-            } else if !text.is_empty() {
-                let is_header = !starts_at_body;
-                let in_scope = if is_header {
-                    // A tuple struct or a one-line item: its fields are on
-                    // this line, after the name.
-                    text.find(['(', '{']).map(|at| &text[at..]).unwrap_or("")
-                } else {
-                    text
-                };
-                if names_value(in_scope) && !attrs.contains("safe_json::") {
-                    flag(no, "a Deserialize type with a Value in it: add deserialize_with = \"crate::safe_json::value\" (or ::option)");
+            let ends = fsq.ends_with(',') || fsq.ends_with('{') || fsq.ends_with('}') || level <= 0;
+            if ends && !field.is_empty() {
+                if names_value(&field) && !field_attrs.contains("safe_json::") {
+                    flag(field_no, "a Deserialize type with a Value in it: add deserialize_with = \"crate::safe_json::value\" (or ::option)");
                 }
-                attrs.clear();
+                field.clear();
+                field_attrs.clear();
             }
             k += 1;
-            if opened && level <= 0 || (!opened && text.ends_with(';')) {
-                break;
-            }
         }
     }
     found.sort();
     found.dedup();
     found
+}
+
+/// The attribute starting at line `k`, read to its closing `]`, as its text
+/// with comments blanked; and the index of the line after it.
+fn attribute(lines: &[Line], k: usize) -> (String, usize) {
+    let mut level = 0i32;
+    let mut out = String::new();
+    let mut j = k;
+    while j < lines.len() {
+        for ch in lines[j].code.chars() {
+            match ch {
+                '[' => level += 1,
+                ']' => level -= 1,
+                _ => {}
+            }
+        }
+        out.push_str(lines[j].text);
+        out.push(' ');
+        j += 1;
+        if level <= 0 {
+            break;
+        }
+    }
+    (out, j)
 }
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -388,6 +561,20 @@ fn test_the_guard_catches_each_shape() {
         "fn f(t: &str) {\n    let v: Option<Value> = from_str(t).ok();\n}",
         "fn f(t: Value) {\n    let v: Map<String, Value> = serde_json::from_value(t).unwrap();\n}",
         "fn f(t: &str) {\n    let value: Value =\n        serde_json::from_str(t).map_err(|e| e.to_string())?;\n}",
+        // sqlx's name for the same type.
+        "fn f(t: &str) {\n    let v: sqlx::types::JsonValue = serde_json::from_str(t).unwrap();\n}",
+        "#[derive(Deserialize)]\nstruct B {\n    state: sqlx::types::JsonValue,\n}",
+        // Other readers.
+        "fn f(t: &str) {\n    let v = t.parse::<serde_json::Value>().unwrap();\n}",
+        "fn f(t: &str) {\n    let v = serde_json::Value::from_str(t).unwrap();\n}",
+        "fn f(t: &str) {\n    let mut de = serde_json::Deserializer::from_str(t);\n    let v: Value = serde::Deserialize::deserialize(&mut de).unwrap();\n}",
+        "fn f(b: &[u8]) {\n    let v = axum::Json::<serde_json::Value>::from_bytes(b);\n}",
+        "fn f(t: &str) {\n    for v in serde_json::Deserializer::from_str(t).into_iter::<Value>() {}\n}",
+        // A type that comes from a pattern, or from the function's return.
+        "fn f(t: &str) {\n    if let Ok(Value::Object(m)) = serde_json::from_str(t) {\n        let _ = m;\n    }\n}",
+        "fn f(t: &str) {\n    if let Ok(Value::Object(m)) =\n        serde_json::from_str(t)\n    {\n        let _ = m;\n    }\n}",
+        "fn f(t: &str) -> Option<Value> {\n    serde_json::from_str(t).ok()\n}",
+        "pub fn f(t: &str) -> Result<serde_json::Value, String> {\n    let x = 1;\n    serde_json::from_str(t).map_err(|e| e.to_string())\n}",
         "async fn h(Json(v): Json<serde_json::Value>) {}",
         "async fn h(Query(q): Query<HashMap<String, Value>>) {}",
         "#[derive(Deserialize)]\nstruct B {\n    id: i64,\n    state: serde_json::Value,\n}",
@@ -397,6 +584,15 @@ fn test_the_guard_catches_each_shape() {
         "#[derive(Deserialize)]\nstruct B(Value);",
         "#[derive(Deserialize)]\n#[serde(untagged)]\nenum E {\n    Text(String),\n    Other(Value),\n}",
         "#[derive(Deserialize)]\nenum E {\n    A { inner: Value },\n}",
+        "#[derive(Deserialize)]\nenum E {\n    A {\n        #[serde(default)]\n        inner: Value,\n    },\n}",
+        // Attributes rustfmt has wrapped.
+        "#[derive(Deserialize)]\n#[serde(\n    rename_all = \"camelCase\",\n    deny_unknown_fields\n)]\nstruct B {\n    state: Value,\n}",
+        "#[derive(\n    Debug,\n    Clone,\n    PartialEq,\n    Eq,\n    serde::Serialize,\n    serde::Deserialize\n)]\nstruct B {\n    state: Value,\n}",
+        "#[derive(Deserialize)]\nstruct B {\n    #[serde(\n        default,\n        rename = \"a_much_longer_name_than_fits_on_one_line_with_the_rest\"\n    )]\n    state: Option<Value>,\n}",
+        // A field whose type rustfmt moved to its own line.
+        "#[derive(Deserialize)]\nstruct B {\n    #[serde(default)]\n    pub a_field_with_a_long_name:\n        Option<serde_json::Value>,\n}",
+        // A comment is not the helper.
+        "#[derive(Deserialize)]\nstruct B {\n    #[serde(default)] // not crate::safe_json::value\n    state: Value,\n}",
         "type Doc = serde_json::Value;",
         "use serde_json::Value as Doc;",
     ];
@@ -405,15 +601,19 @@ fn test_the_guard_catches_each_shape() {
     }
 
     let fine = [
-        // The module's own forms.
+        // The module's own forms, attributes wrapped or not.
         "#[derive(Deserialize)]\nstruct B {\n    #[serde(deserialize_with = \"crate::safe_json::value\")]\n    state: serde_json::Value,\n    #[serde(default, deserialize_with = \"crate::safe_json::option\")]\n    settings: Option<Value>,\n}",
+        "#[derive(Deserialize)]\nstruct B {\n    #[serde(\n        default,\n        deserialize_with = \"crate::safe_json::option\"\n    )]\n    settings: Option<Value>,\n    id: i64,\n}",
         "fn f(t: &str) { let v = crate::safe_json::from_str(t); }",
+        "fn f(t: &str) -> Option<Value> {\n    crate::safe_json::from_str(t).ok()\n}",
         // Serialize only: nothing is read.
         "#[derive(Serialize)]\nstruct Out {\n    options: serde_json::Value,\n}",
         // A typed read with no Value in it.
         "fn f(t: &str) { let p: Plan = serde_json::from_str(t).unwrap(); }",
+        "fn f(t: &str) -> Option<Plan> {\n    serde_json::from_str(t).ok()\n}",
         // Writing a Value is not reading one.
         "fn f() -> serde_json::Value { serde_json::json!({}) }",
+        "fn f(v: &Value) -> String {\n    v.to_string()\n}",
         // Strings and comments.
         "// serde_json::from_str::<Value>(t)\nfn f() { let s = \"Value::deserialize(d)\"; let r = r#\"Json<Value>\"#; }",
         "/* let v: Value = serde_json::from_str(t); */ fn f() {}",
@@ -422,6 +622,8 @@ fn test_the_guard_catches_each_shape() {
         "#[cfg(test)]\nfn f(t: &str) -> Value { serde_json::from_str::<Value>(t).unwrap() }",
         // A lifetime is not a char literal.
         "fn f<'a>(x: &'a str) -> &'a str { x }",
+        // After a function returning a Value has ended, its rule has too.
+        "fn f() -> Value {\n    serde_json::json!(1)\n}\nfn g(t: &str) -> Option<Plan> {\n    serde_json::from_str(t).ok()\n}",
     ];
     for snippet in fine {
         assert!(

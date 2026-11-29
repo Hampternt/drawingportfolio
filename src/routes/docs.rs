@@ -94,7 +94,7 @@ thorough review — often of the plan, before any code is written.";
 /// as measured on `MEASURED_ON`. Re-measure, never copy from another document.
 const WORKSPACE_TESTS: u32 = 1392;
 const BOARD_CHECKS: u32 = 458;
-const MEASURED_ON: &str = "2026-11-19";
+const MEASURED_ON: &str = "2026-11-29";
 #[derive(Template)]
 #[template(path = "docs.html")]
 struct DocsTemplate {
