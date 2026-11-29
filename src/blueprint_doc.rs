@@ -284,27 +284,69 @@ pub fn type_key(t: &str) -> String {
         .collect()
 }
 
+/// How many characters of a type label a problem line or a wire's flag
+/// shows. These repeat a label once per wire, so a plan of long labels on
+/// many wires would otherwise answer with wires × label length. No ordinary
+/// label comes near it; the node's own port list always shows it whole.
+pub const SHOWN_LABEL_CHARS: usize = 120;
+
+/// `label` as a problem line or a flag shows it: whole, or cut to
+/// [`SHOWN_LABEL_CHARS`] characters and an ellipsis.
+pub fn shown_label(label: &str) -> std::borrow::Cow<'_, str> {
+    match label.char_indices().nth(SHOWN_LABEL_CHARS) {
+        None => std::borrow::Cow::Borrowed(label),
+        Some((at, _)) => std::borrow::Cow::Owned(format!("{}…", &label[..at])),
+    }
+}
+
 /// One wire and what is wrong with it, as `checkGraph()` reports it.
+///
+/// It borrows from the plan: nothing here copies a label, so checking costs
+/// the plan's own size, not wires × label length.
 #[derive(Debug)]
-pub struct WireCheck {
-    pub a: String,
-    pub b: String,
+pub struct WireCheck<'a> {
+    pub a: &'a str,
+    pub b: &'a str,
     /// The output's type, if that end resolves.
-    pub from_type: Option<String>,
+    pub from_type: Option<&'a str>,
     /// The input's type, if that end resolves.
-    pub to_type: Option<String>,
+    pub to_type: Option<&'a str>,
     /// Why the wire dangles; empty when it does not.
     pub why: String,
     pub mismatch: bool,
 }
 
-impl WireCheck {
+impl WireCheck<'_> {
     pub fn dangling(&self) -> bool {
         !self.why.is_empty()
     }
 }
 
-pub fn check_graph(graph: &Graph) -> Vec<WireCheck> {
+/// Each port's folded type ([`type_key`]) as a small number, folded the
+/// first time the port is asked about: equal numbers, matching types.
+#[derive(Default)]
+struct TypeIds<'a> {
+    by_key: HashMap<String, usize>,
+    by_port: HashMap<(&'a str, &'a str, bool), usize>,
+}
+
+impl<'a> TypeIds<'a> {
+    fn id(&mut self, node: &'a str, port: &'a str, out: bool, label: &str) -> usize {
+        if let Some(&id) = self.by_port.get(&(node, port, out)) {
+            return id;
+        }
+        let next = self.by_key.len();
+        let id = *self.by_key.entry(type_key(label)).or_insert(next);
+        self.by_port.insert((node, port, out), id);
+        id
+    }
+}
+
+pub fn check_graph(graph: &Graph) -> Vec<WireCheck<'_>> {
+    // Each port's folded type, as a number: two ports' types match when
+    // their numbers do. Folded once per port, so a label on a thousand
+    // wires is folded once, and comparing two is comparing two numbers.
+    let mut types = TypeIds::default();
     graph
         .wires
         .iter()
@@ -313,8 +355,8 @@ pub fn check_graph(graph: &Graph) -> Vec<WireCheck> {
             let (bn, bp) = split(b);
             let na = graph.nodes.get(an);
             let nb = graph.nodes.get(bn);
-            let ft = na.and_then(|n| n.out.get(ap)).cloned();
-            let tt = nb.and_then(|n| n.ins.get(bp)).cloned();
+            let ft = na.and_then(|n| n.out.get(ap)).map(String::as_str);
+            let tt = nb.and_then(|n| n.ins.get(bp)).map(String::as_str);
             let why = if na.is_none() {
                 format!(r#"no node "{an}""#)
             } else if ft.is_none() {
@@ -326,13 +368,15 @@ pub fn check_graph(graph: &Graph) -> Vec<WireCheck> {
             } else {
                 String::new()
             };
-            let mismatch = match (&ft, &tt) {
-                (Some(f), Some(t)) => why.is_empty() && type_key(f) != type_key(t),
+            let mismatch = match (ft, tt) {
+                (Some(f), Some(t)) => {
+                    why.is_empty() && types.id(an, ap, true, f) != types.id(bn, bp, false, t)
+                }
                 _ => false,
             };
             WireCheck {
-                a: a.clone(),
-                b: b.clone(),
+                a,
+                b,
                 from_type: ft,
                 to_type: tt,
                 why,
@@ -511,7 +555,7 @@ pub fn outline(doc: &Doc) -> Outline {
             // a node's ports cost their own wires rather than every wire.
             let mut from_port: HashMap<&str, Vec<&WireCheck>> = HashMap::new();
             for w in &checks {
-                from_port.entry(w.a.as_str()).or_default().push(w);
+                from_port.entry(w.a).or_default().push(w);
             }
             let wires_from = |from: &str| from_port.get(from).map_or(&[][..], Vec::as_slice);
             let nodes = graph
@@ -523,8 +567,7 @@ pub fn outline(doc: &Doc) -> Outline {
                         .iter()
                         .map(|(k, t)| {
                             let from = format!("{name}.{k}");
-                            let to: Vec<&str> =
-                                wires_from(&from).iter().map(|w| w.b.as_str()).collect();
+                            let to: Vec<&str> = wires_from(&from).iter().map(|w| w.b).collect();
                             if to.is_empty() {
                                 format!("{k}: {t}")
                             } else {
@@ -612,8 +655,8 @@ pub fn outline(doc: &Doc) -> Outline {
                         (
                             format!(
                                 "mismatch: {} ≠ {}",
-                                w.from_type.as_deref().unwrap_or(""),
-                                w.to_type.as_deref().unwrap_or("")
+                                shown_label(w.from_type.unwrap_or("")),
+                                shown_label(w.to_type.unwrap_or(""))
                             ),
                             "mismatch",
                         )
@@ -630,8 +673,8 @@ pub fn outline(doc: &Doc) -> Outline {
             // `outline.md`'s problem lines: one line each, as the nodes are.
             for w in &checks {
                 let (ft, tt) = (
-                    one_line(w.from_type.as_deref().unwrap_or("")),
-                    one_line(w.to_type.as_deref().unwrap_or("")),
+                    one_line(&shown_label(w.from_type.unwrap_or(""))),
+                    one_line(&shown_label(w.to_type.unwrap_or(""))),
                 );
                 if w.mismatch {
                     problems.push(format!("mismatch: {} ({ft}) → {} ({tt})", w.a, w.b));
@@ -995,7 +1038,7 @@ pub fn problem_list(doc: &Doc) -> Vec<Problem> {
     let mut problems = Vec::new();
     for g in graph_order(doc) {
         for w in check_graph(&doc.graphs[g]) {
-            let wire = [w.a.clone(), w.b.clone()];
+            let wire = [w.a.to_string(), w.b.to_string()];
             if w.dangling() {
                 problems.push(Problem {
                     kind: "dangling",
@@ -1012,8 +1055,8 @@ pub fn problem_list(doc: &Doc) -> Vec<Problem> {
                     graph: g.to_string(),
                     wire,
                     why: None,
-                    from: w.from_type,
-                    to: w.to_type,
+                    from: w.from_type.map(|t| shown_label(t).into_owned()),
+                    to: w.to_type.map(|t| shown_label(t).into_owned()),
                 });
             }
         }
@@ -1576,5 +1619,67 @@ mod tests {
         let stored = stored.replace("1e300,-1e300", "100000.5,0");
         let (m, _) = merged(body, &stored);
         assert_eq!(m.placed, ["main/far", "main/b", "main/c"]);
+    }
+
+    /// The work and the output of checking a plan grow with the plan, not
+    /// with wires times label length: a stored plan of long, mismatched type
+    /// labels on many wires is checked, counted and outlined at once, and
+    /// what it is answered with stays small. Before, each wire cloned and
+    /// folded both labels, and every problem carried both in full.
+    #[test]
+    fn test_long_labels_on_many_wires_cost_the_plan_not_wires_times_labels() {
+        let (len, wires) = (50_000, 5_000);
+        let doc = serde_json::json!({
+            "v": 1, "root": "main",
+            "graphs": { "main": {
+                "nodes": {
+                    "a": { "kind": "machine", "out": { "p": "T".repeat(len) } },
+                    "b": { "kind": "machine", "in": { "x": "U".repeat(len) } },
+                },
+                "wires": vec![["a.p", "b.x"]; wires],
+            } },
+        })
+        .to_string();
+        let doc = parse(&doc).unwrap();
+        let t = std::time::Instant::now();
+        let s = summarize(&doc);
+        let problems = problem_list(&doc);
+        let o = outline(&doc);
+        let took = t.elapsed();
+        assert_eq!((s.wires, s.mismatch), (wires, wires));
+        assert_eq!(problems.len(), wires);
+        let answer = serde_json::to_string(&problems).unwrap();
+        assert!(
+            answer.len() < 2_000_000,
+            "the answer is {} bytes",
+            answer.len()
+        );
+        let md: usize = o.problems.iter().map(String::len).sum();
+        assert!(md < 2_000_000, "outline.md's problems are {md} bytes");
+        let flags: usize = o.graphs[0].wires.iter().map(|w| w.flag.len()).sum();
+        assert!(
+            flags < 2_000_000,
+            "the HTML outline's flags are {flags} bytes"
+        );
+        assert!(took < std::time::Duration::from_secs(5), "took {took:?}");
+        // A shortened label says so, and still starts as the label does.
+        let shown = problems[0].from.as_deref().unwrap();
+        assert!(
+            shown.starts_with("TTTT") && shown.ends_with('…'),
+            "{shown:.20}"
+        );
+    }
+
+    /// A label of ordinary length is shown whole, and a long one is cut on a
+    /// character boundary.
+    #[test]
+    fn test_shown_label_cuts_only_long_labels() {
+        assert_eq!(shown_label("Vec<Row>"), "Vec<Row>");
+        let exact = "a".repeat(SHOWN_LABEL_CHARS);
+        assert_eq!(shown_label(&exact), exact);
+        let long = "é".repeat(SHOWN_LABEL_CHARS + 5);
+        let cut = shown_label(&long);
+        assert_eq!(cut.chars().count(), SHOWN_LABEL_CHARS + 1);
+        assert!(cut.ends_with('…'));
     }
 }
