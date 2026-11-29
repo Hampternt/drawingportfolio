@@ -294,9 +294,30 @@
   // the tests pin both to the same fixtures.
   function isObj(x) { return !!x && typeof x === 'object' && !Array.isArray(x); }
 
+  // The object key serde_json reserves for its own use. The server refuses a
+  // plan that uses it anywhere (src/safe_json.rs), so the editor does too:
+  // otherwise it would save plans the server throws away.
+  var JSON_RESERVED = '$serde_json::private::RawValue';
+
+  // Whether JSON_RESERVED is a key anywhere in `v`. A loop over a stack of
+  // its own, not recursion, so no plan is deep enough to overflow it.
+  function usesReservedKey(v) {
+    var stack = [v];
+    while (stack.length) {
+      var x = stack.pop();
+      if (Array.isArray(x)) { for (var i = 0; i < x.length; i++) stack.push(x[i]); }
+      else if (x !== null && typeof x === 'object') {
+        if (Object.prototype.hasOwnProperty.call(x, JSON_RESERVED)) return true;
+        for (var k in x) if (Object.prototype.hasOwnProperty.call(x, k)) stack.push(x[k]);
+      }
+    }
+    return false;
+  }
+
   function validate(doc) {
     var errs = [];
     if (!isObj(doc)) return ['the plan is not a JSON object'];
+    if (usesReservedKey(doc)) return ['the plan uses a key the JSON library reserves for itself'];
     if (doc.v !== 1) errs.push('"v" must be 1');
     if (!isObj(doc.graphs)) return errs.concat(['"graphs" must be an object']);
     if (typeof doc.root !== 'string' || !Object.prototype.hasOwnProperty.call(doc.graphs, doc.root)) {

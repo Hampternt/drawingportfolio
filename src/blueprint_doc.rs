@@ -636,7 +636,7 @@ pub fn outline(doc: &Doc) -> Outline {
 /// on the node, and nothing here can reorder one. `None` if the text is not
 /// a JSON object, which a stored plan always is.
 pub fn export_without_layout(payload: &str) -> Option<String> {
-    let mut top: IndexMap<String, Box<RawValue>> = serde_json::from_str(payload).ok()?;
+    let mut top = crate::safe_json::top_level(payload).ok()?;
     top.shift_remove("layout");
     serde_json::to_string(&top).ok()
 }
@@ -787,7 +787,7 @@ pub struct AiBody {
 /// `layout` is taken out *before* validation: it is ignored whatever it
 /// holds, so a malformed one is not a reason to refuse the write.
 pub fn read_ai_body(text: &str) -> Result<AiBody, Vec<String>> {
-    let mut top: IndexMap<String, Box<RawValue>> = match serde_json::from_str(text) {
+    let mut top = match crate::safe_json::top_level(text) {
         Ok(top) => top,
         // Not JSON, or not an object. `parse` words both.
         Err(_) => {
@@ -817,10 +817,10 @@ pub struct Merged {
 
 /// The stored `layout`, each position kept as the text it was stored as.
 fn stored_layout(stored: &str) -> IndexMap<String, Box<RawValue>> {
-    serde_json::from_str::<IndexMap<String, Box<RawValue>>>(stored)
+    crate::safe_json::top_level(stored)
         .ok()
         .and_then(|mut top| top.shift_remove("layout"))
-        .and_then(|layout| serde_json::from_str(layout.get()).ok())
+        .and_then(|layout| crate::safe_json::top_level(layout.get()).ok())
         .unwrap_or_default()
 }
 
@@ -971,7 +971,9 @@ mod tests {
         let (mut accepted, mut refused) = (0, 0);
         for c in cases {
             let name = c["name"].as_str().unwrap();
-            let text = if c["doc"] == "demo" {
+            let text = if let Some(text) = c["text"].as_str() {
+                text.to_string()
+            } else if c["doc"] == "demo" {
                 DEMO.to_string()
             } else {
                 c["doc"].to_string()

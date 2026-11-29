@@ -1557,4 +1557,44 @@ mod tests {
             assert!(!code.contains(banned), "{banned}");
         }
     }
+
+    /// A body using the key serde_json reserves for itself is refused
+    /// wherever it is (bar a `layout`, which is set aside unread and never
+    /// stored), and the plan is left as it was.
+    #[tokio::test]
+    async fn test_an_ai_write_using_the_reserved_key_is_refused_and_changes_nothing() {
+        use crate::safe_json::testkit::wrapped;
+        let w = world().await;
+        let token = mint_as_owner(&w, "writer", "write", "").await;
+        let before = stored(&w, w.scratch).await;
+        for body in [
+            format!(
+                r#"{{"v":{},"root":"main","graphs":{{"main":{{"nodes":{{}},"wires":[]}}}}}}"#,
+                wrapped("1")
+            ),
+            format!(
+                r#"{{"v":1,"root":"main","graphs":{{"main":{{"nodes":{{"a":{{"kind":"machine","in":{}}}}},"wires":[]}}}}}}"#,
+                wrapped("{}")
+            ),
+            format!(
+                r#"{{"v":1,"root":"main","graphs":{{"main":{{"nodes":{{}},"wires":[]}}}},"{}":"1"}}"#,
+                crate::safe_json::testkit::RESERVED
+            ),
+        ] {
+            let a = ai_put(&w, SCRATCH_JSON, &token, "\"1\"", &body).await;
+            assert_eq!(a.status, StatusCode::BAD_REQUEST, "{body}: {}", a.body);
+            assert!(a.body.contains("not valid JSON"), "{}", a.body);
+        }
+        assert_eq!(stored(&w, w.scratch).await, before);
+
+        // In a body's layout it is ignored with the rest of the layout, and
+        // the stored layout is what the plan keeps.
+        let body = format!(
+            r#"{{"v":1,"root":"main","graphs":{{"main":{{"nodes":{{}},"wires":[]}}}},"layout":{}}}"#,
+            wrapped("{}")
+        );
+        let a = ai_put(&w, SCRATCH_JSON, &token, "\"1\"", &body).await;
+        assert_eq!(a.status, StatusCode::OK, "{}", a.body);
+        assert!(!stored(&w, w.scratch).await.1.contains("$serde_json"));
+    }
 }

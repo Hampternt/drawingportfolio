@@ -264,7 +264,7 @@ function canvasMeasure(name, n, doc) {
   ok(FIX.cases.length >= 40, 'the fixture has ' + FIX.cases.length + ' cases');
   ok(FIX.cases.some((c) => c.ok) && FIX.cases.some((c) => !c.ok), 'and both accepted and refused ones');
   FIX.cases.forEach((c) => {
-    const doc = c.doc === 'demo' ? DEMO : c.doc;
+    const doc = c.text !== undefined ? JSON.parse(c.text) : c.doc === 'demo' ? DEMO : c.doc;
     const errs = M.validate(doc);
     if (c.ok) {
       eq(errs, [], 'accepts: ' + c.name);
