@@ -662,4 +662,118 @@ mod tests {
             );
         }
     }
+
+    // ── Deeply nested input ─────────────────────────────────────────────────
+
+    /// Before `safe_json`, the nested body ended the process: no session
+    /// needed, one request.
+    #[tokio::test]
+    async fn test_a_deeply_nested_credential_is_refused_by_both_finish_routes() {
+        use crate::safe_json::testkit::{deep, nested_reserved};
+        let (app, _pool) = app_with_pool().await;
+        for (uri, local) in [
+            ("/api/auth/login/finish", false),
+            ("/api/auth/register/finish", true),
+        ] {
+            let body = format!(r#"{{"challenge_id":"x","credential":{}}}"#, deep(5000));
+            let (status, _) = post_json(&app, uri, body, local).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
+
+            let body = format!(
+                r#"{{"challenge_id":"x","credential":{}}}"#,
+                nested_reserved(150)
+            );
+            let (status, _) = post_json(&app, uri, body, local).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{uri}");
+        }
+    }
+
+    /// webauthn-rs-core 0.5.4's `test_deserialise_ipados_5ci` credential.
+    const CREDENTIAL: &str = r#"{"cred_id":"uZcVDBVS68E_MtAgeQpElJxldF_6cY9sSvbWqx_qRh8wiu42lyRBRmh5yFeD_r9k130dMbFHBHI9RTFgdJQIzQ","cred":{"type_":"ES256","key":{"EC_EC2":{"curve":"SECP256R1","x":[194,126,127,109,252,23,131,21,252,6,223,99,44,254,140,27,230,17,94,5,133,28,104,41,144,69,171,149,161,26,200,243],"y":[143,123,183,156,24,178,21,248,117,159,162,69,171,52,188,252,26,59,6,47,103,92,19,58,117,103,249,0,219,8,95,196]}}},"counter":2,"user_verified":false,"backup_eligible":false,"backup_state":false,"registration_policy":"preferred","extensions":{"cred_protect":"NotRequested","hmac_create_secret":"NotRequested"},"attestation":{"data":{"Basic":["MIICvTCCAaWgAwIBAgIEK_F8eDANBgkqhkiG9w0BAQsFADAuMSwwKgYDVQQDEyNZdWJpY28gVTJGIFJvb3QgQ0EgU2VyaWFsIDQ1NzIwMDYzMTAgFw0xNDA4MDEwMDAwMDBaGA8yMDUwMDkwNDAwMDAwMFowbjELMAkGA1UEBhMCU0UxEjAQBgNVBAoMCVl1YmljbyBBQjEiMCAGA1UECwwZQXV0aGVudGljYXRvciBBdHRlc3RhdGlvbjEnMCUGA1UEAwweWXViaWNvIFUyRiBFRSBTZXJpYWwgNzM3MjQ2MzI4MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEdMLHhCPIcS6bSPJZWGb8cECuTN8H13fVha8Ek5nt-pI8vrSflxb59Vp4bDQlH8jzXj3oW1ZwUDjHC6EnGWB5i6NsMGowIgYJKwYBBAGCxAoCBBUxLjMuNi4xLjQuMS40MTQ4Mi4xLjcwEwYLKwYBBAGC5RwCAQEEBAMCAiQwIQYLKwYBBAGC5RwBAQQEEgQQxe9V_62aS5-1gK3rr-Am0DAMBgNVHRMBAf8EAjAAMA0GCSqGSIb3DQEBCwUAA4IBAQCLbpN2nXhNbunZANJxAn_Cd-S4JuZsObnUiLnLLS0FPWa01TY8F7oJ8bE-aFa4kTe6NQQfi8-yiZrQ8N-JL4f7gNdQPSrH-r3iFd4SvroDe1jaJO4J9LeiFjmRdcVa-5cqNF4G1fPCofvw9W4lKnObuPakr0x_icdVq1MXhYdUtQk6Zr5mBnc4FhN9qi7DXqLHD5G7ZFUmGwfIcD2-0m1f1mwQS8yRD5-_aDCf3vutwddoi3crtivzyromwbKklR4qHunJ75LGZLZA8pJ_mXnUQ6TTsgRqPvPXgQPbSyGMf2z_DIPbQqCD_Bmc4dj9o6LozheBdDtcZCAjSPTAd_ui"]},"metadata":"None"},"attestation_format":"Packed"}"#;
+
+    /// webauthn-rs reads the client data into a struct with a flattened map
+    /// of `serde_json::Value`, which this repo cannot reach into; the check
+    /// before the ceremony is what stands between the nested text and it.
+    /// Registration reads the client data first; login after the
+    /// authenticator data, so that is sent well formed (37 bytes: an RP id
+    /// hash, the user-present flag and a zero counter).
+    #[tokio::test]
+    async fn test_login_refuses_deeply_nested_client_data() {
+        use crate::safe_json::testkit::nested_reserved;
+        let (app, pool) = app_with_pool().await;
+
+        let client_data = |kind: &str| {
+            format!(
+                r#"{{"type":"{kind}","challenge":"AAAA","origin":"http://localhost:3000","x":{}}}"#,
+                nested_reserved(150)
+            )
+        };
+
+        // A registered credential, from webauthn-rs's own tests: the ceremony
+        // looks the credential up before it reads the client data, and
+        // `/api/auth/login/start` lists every registered id to anyone.
+        let credential: serde_json::Value = serde_json::from_str(CREDENTIAL).unwrap();
+        let id = credential["cred_id"].as_str().unwrap().to_string();
+        let state: PasskeyAuthentication = serde_json::from_value(serde_json::json!({
+            "ast": {
+                "credentials": [credential], "policy": "required", "challenge": "AAAA",
+                "appid": null, "allow_backup_eligible_upgrade": false
+            }
+        }))
+        .unwrap();
+        crate::db::save_challenge(
+            &pool,
+            "c-deep",
+            &serde_json::to_string(&state).unwrap(),
+            "2099-01-01T00:00:00",
+        )
+        .await;
+        let mut authenticator_data = vec![0u8; 32];
+        authenticator_data.extend([0x01, 0, 0, 0, 0]);
+        let body = serde_json::json!({
+            "challenge_id": "c-deep",
+            "credential": {
+                "id": id, "rawId": id, "type": "public-key", "extensions": {},
+                "response": {
+                    "authenticatorData": b64(&authenticator_data), "signature": "AAAA",
+                    "userHandle": null,
+                    "clientDataJSON": b64(client_data("webauthn.get").as_bytes())
+                }
+            }
+        })
+        .to_string();
+        let (status, text) = post_json(&app, "/api/auth/login/finish", body, false).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(text.contains("client data is not valid"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn test_registration_refuses_deeply_nested_client_data() {
+        use crate::safe_json::testkit::nested_reserved;
+        let (app, _pool) = app_with_pool().await;
+
+        let client_data = |kind: &str| {
+            format!(
+                r#"{{"type":"{kind}","challenge":"AAAA","origin":"http://localhost:3000","x":{}}}"#,
+                nested_reserved(150)
+            )
+        };
+
+        let (_, text) = post_json(&app, "/api/auth/register/start", "{}".into(), true).await;
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let body = serde_json::json!({
+            "challenge_id": v["challenge_id"],
+            "credential": {
+                "id": "AAAA", "rawId": "AAAA", "type": "public-key", "extensions": {},
+                "response": {
+                    "attestationObject": "AAAA",
+                    "clientDataJSON": b64(client_data("webauthn.create").as_bytes())
+                }
+            }
+        })
+        .to_string();
+        let (status, text) = post_json(&app, "/api/auth/register/finish", body, true).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(text.contains("client data is not valid"), "{text}");
+    }
 }

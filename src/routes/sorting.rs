@@ -3290,4 +3290,78 @@ mod tests {
         assert!(!html.contains("4000000001"), "the stored plan was read");
         assert!(!html.contains("Marlink"), "the stored plan was read");
     }
+
+    // ── Deeply nested input ─────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn test_a_deeply_nested_paste_board_state_or_rule_set_is_refused() {
+        use crate::safe_json::testkit::{deep, nested_reserved};
+        let (app, pool) = app_with_pool().await;
+        let (cookie, driver) = member_cookie(&pool, "driver").await;
+
+        for x in [deep(5000), nested_reserved(150)] {
+            let doc = format!(r#"{{"session":{{}},"x":{x}}}"#);
+            let body = format!("payload={}", urlencode(&doc));
+            let resp = app
+                .clone()
+                .oneshot(req("POST", "/sorting", Some(&cookie), &body, false))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), HttpStatus::OK);
+        }
+        assert!(crate::db::list_sorting_sessions(&pool, driver)
+            .await
+            .is_empty());
+
+        post_sample(&app, &cookie).await;
+        for (x, want) in [
+            (deep(5000), HttpStatus::BAD_REQUEST),
+            (nested_reserved(150), HttpStatus::UNPROCESSABLE_ENTITY),
+        ] {
+            let action = format!(r#"{{"seq":1,"kind":"push","state":{x}}}"#);
+            let resp = app
+                .clone()
+                .oneshot(req(
+                    "POST",
+                    "/api/sorting/sessions/1/actions",
+                    Some(&cookie),
+                    &action,
+                    true,
+                ))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), want);
+            let rules = format!(r#"{{"settings":{x}}}"#);
+            let resp = app
+                .clone()
+                .oneshot(req(
+                    "POST",
+                    "/api/sorting/rules",
+                    Some(&cookie),
+                    &rules,
+                    true,
+                ))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), want);
+        }
+        assert!(crate::db::get_sorting_actions(&pool, 1, driver)
+            .await
+            .is_empty());
+        assert!(crate::db::get_sorting_rules(&pool, driver).await.is_none());
+
+        // A stored plan holding the nested text opens as an empty board.
+        let stored = SAMPLE.replace(r#""1000703538""#, &nested_reserved(150));
+        sqlx::query("UPDATE sorting_sessions SET payload = ? WHERE id = 1")
+            .bind(&stored)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let resp = app
+            .clone()
+            .oneshot(req("GET", "/sorting/1", Some(&cookie), "", false))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), HttpStatus::OK);
+    }
 }
