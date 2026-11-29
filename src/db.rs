@@ -3441,7 +3441,8 @@ pub async fn use_blueprint_token(
 /// not a gate.
 async fn touch_blueprint_token(pool: &DbPool, id: i64) {
     if let Err(e) = sqlx::query!(
-        "UPDATE blueprint_tokens SET last_used_at = datetime('now') WHERE id = ?",
+        "UPDATE blueprint_tokens SET last_used_at = datetime('now')
+         WHERE id = ? AND revoked_at IS NULL",
         id
     )
     .execute(pool)
@@ -7304,6 +7305,23 @@ mod tests {
         let before = last().await;
         use_blueprint_token(&pool, "t").await.unwrap().unwrap();
         assert_ne!(last().await, before, "after it: written");
+    }
+
+    /// A revoke that lands between a token's lookup and its touch is not
+    /// followed by a "last used" after it.
+    #[tokio::test]
+    async fn test_a_revoked_token_is_never_touched() {
+        let pool = test_pool().await;
+        let id = bp_token(&pool, OWNER, "t", PlanReach::All).await.unwrap();
+        assert!(revoke_blueprint_token(&pool, id, OWNER).await.unwrap());
+        touch_blueprint_token(&pool, id).await;
+        let last: Option<String> =
+            sqlx::query_scalar("SELECT last_used_at FROM blueprint_tokens WHERE id = ?")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(last, None);
     }
 
     /// A database that cannot answer is an error, never the "no such row"
