@@ -320,9 +320,28 @@ node tests/js/blueprint-model.test.js
 460 checks, all passed
 ```
 
-That is the quick gate and the root package's tests. **`./scripts/verify.sh`
-has not been run**, so the `drinkinggame` suite, `cargo fmt --check` and
-clippy from clean are unconfirmed on this head.
+That is the quick gate and the root package's tests.
+
+**The full gate ran on 2026-11-29**, on `c6cb152` plus docs
+(`kepler/29-feat/blueprint-planner-2`), before any review fix:
+
+```
+=== cargo fmt --check
+=== cargo clippy
+=== cargo test
+test result: ok. 496 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.32s
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 709 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.03s
+test result: ok. 255 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 20.83s
+ok   docs/design/sorting-live/src/model.test.js — passed 265/265 checks
+ok   docs/design/sorting-live/src/board.test.js — passed 193/193 checks
+ok   tests/js/blueprint-model.test.js — 460 checks, all passed
+VERIFY OK — fmt, clippy, tests, JS syntax, board suites all clean.
+```
+
+That is 1468 tests. Clippy was not measured from a clean build, so the
+18-warning baseline is unconfirmed. The gate runs again after the review's
+fixes, and that run is the one Built quotes.
 
 **Left to do, in order:**
 
@@ -332,10 +351,11 @@ clippy from clean are unconfirmed on this head.
 2. The smoke load in a real browser: **done 2026-11-29** in headless
    Chrome. It passed, and found one layout bug (the token list widened the
    page on a phone), fixed in `c6cb152`.
-3. The repo ritual still open: the test count in `CLAUDE.md` and
-   `WORKSPACE_TESTS` in `/docs` (both still say 1375), and `/docs`' wording
-   where it describes Blueprints.
-4. `./scripts/verify.sh`, then Built, with the exact `curl` lines.
+3. The repo ritual: the test count in `CLAUDE.md` and `WORKSPACE_TESTS` in
+   `/docs` say 1468 as of 2026-11-29 and are measured again after the
+   fixes. Still open: `/docs`' wording where it describes Blueprints.
+4. `./scripts/verify.sh` again after the fixes, then Built, with the exact
+   `curl` lines.
 5. The owner's test, then the merge: recreate `dev` from `origin/master`
    first. `deploy/nginx.conf` is copied to the server by hand at release, and
    has not been through `nginx -t` (there is no nginx on the dev machine).
