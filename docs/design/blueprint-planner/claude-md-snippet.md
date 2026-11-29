@@ -37,4 +37,6 @@ so the plan stays true.
   keeps the boxes where they are and places the nodes you add. `notes` in the
   PUT's answer says what it did.
 - A `400` lists everything unreadable about the document; nothing was saved.
-  A `429` means slow down: wait a few seconds and try again.
+  A `429` means slow down: wait a few seconds and try again. A `503` means
+  the site's database is busy: wait a few seconds and try again; your token
+  is fine.

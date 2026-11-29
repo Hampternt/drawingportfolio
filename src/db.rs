@@ -2843,8 +2843,24 @@ pub async fn get_blueprint_plan(
     plan_id: i64,
     user: UserId,
 ) -> Option<BlueprintPlan> {
+    try_get_blueprint_plan(pool, project_id, plan_id, user)
+        .await
+        .unwrap_or_else(|e| {
+            tracing::error!("get_blueprint_plan: {e}");
+            None
+        })
+}
+
+/// [`get_blueprint_plan`], with a database error kept apart from "no such
+/// plan", for the routes that answer the two differently (`503` and `404`).
+pub async fn try_get_blueprint_plan(
+    pool: &DbPool,
+    project_id: i64,
+    plan_id: i64,
+    user: UserId,
+) -> Result<Option<BlueprintPlan>, sqlx::Error> {
     let uid = user.get();
-    sqlx::query!(
+    Ok(sqlx::query!(
         r#"SELECT pl.name as "name!", pl.payload as "payload!", pl.rev as "rev!"
            FROM blueprint_plans pl
            JOIN blueprint_projects p ON p.id = pl.project_id
@@ -2854,14 +2870,12 @@ pub async fn get_blueprint_plan(
         uid
     )
     .fetch_optional(pool)
-    .await
-    .ok()
-    .flatten()
+    .await?
     .map(|r| BlueprintPlan {
         name: r.name,
         payload: r.payload,
         rev: r.rev,
-    })
+    }))
 }
 
 /// Creates a plan in one of this user's projects, at rev 1, with its first
@@ -3007,7 +3021,7 @@ pub async fn save_blueprint_plan(
     let uid = user.get();
     let failed = |e: sqlx::Error| {
         tracing::error!("save_blueprint_plan: {e}");
-        BlueprintSaveOutcome::Missing
+        BlueprintSaveOutcome::Failed
     };
     let mut tx = match pool.begin().await {
         Ok(tx) => tx,
@@ -3042,9 +3056,10 @@ pub async fn save_blueprint_plan(
             // Nothing was written. Let go of the transaction before reading
             // the rev that beat this save.
             drop(tx);
-            match get_blueprint_plan(pool, project_id, plan_id, user).await {
-                Some(plan) => BlueprintSaveOutcome::Stale(plan.rev),
-                None => BlueprintSaveOutcome::Missing,
+            match try_get_blueprint_plan(pool, project_id, plan_id, user).await {
+                Ok(Some(plan)) => BlueprintSaveOutcome::Stale(plan.rev),
+                Ok(None) => BlueprintSaveOutcome::Missing,
+                Err(e) => failed(e),
             }
         }
         Err(e) => failed(e),
@@ -3211,7 +3226,7 @@ pub async fn get_blueprint_revision_payload(
     plan_id: i64,
     user: UserId,
     rev: i64,
-) -> Option<String> {
+) -> Result<Option<String>, sqlx::Error> {
     let uid = user.get();
     sqlx::query_scalar!(
         r#"SELECT r.payload as "payload!"
@@ -3226,8 +3241,6 @@ pub async fn get_blueprint_revision_payload(
     )
     .fetch_optional(pool)
     .await
-    .ok()
-    .flatten()
 }
 
 /// Who wrote the plan's newest revision: the `by` of the `/rev` answer and of
@@ -3275,11 +3288,16 @@ pub async fn create_blueprint_token(
     token_hash: &str,
     scope: TokenScope,
     reach: PlanReach,
-) -> Option<i64> {
+) -> Result<Option<i64>, sqlx::Error> {
     let uid = user.get();
     let scope = scope.as_str();
     let plan_id = reach.only();
-    sqlx::query_scalar!(
+    // In a transaction committed here, not autocommit: sqlx hands back a
+    // RETURNING row before the statement is reset, and an autocommit insert
+    // commits in that reset, whose error is thrown away. The token is shown
+    // once, so it is shown only for a row known to be stored.
+    let mut tx = pool.begin().await?;
+    let id = sqlx::query_scalar!(
         r#"INSERT INTO blueprint_tokens (user_id, label, prefix, token_hash, scope, plan_id)
            SELECT ?, ?, ?, ?, ?, ?
            WHERE ? IS NULL OR EXISTS (
@@ -3297,12 +3315,10 @@ pub async fn create_blueprint_token(
         plan_id,
         uid
     )
-    .fetch_optional(pool)
-    .await
-    .unwrap_or_else(|e| {
-        tracing::error!("create_blueprint_token: {e}");
-        None
-    })
+    .fetch_optional(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(id)
 }
 
 /// This user's tokens for the panel: live ones first, newest first. A token
@@ -3346,7 +3362,11 @@ pub async fn list_blueprint_tokens(pool: &DbPool, user: UserId) -> Vec<Blueprint
 /// Revokes one of this user's tokens. The row is kept, so the panel can still
 /// name it. `false` only if there is no such token for this user; revoking
 /// twice keeps the first time.
-pub async fn revoke_blueprint_token(pool: &DbPool, id: i64, user: UserId) -> bool {
+pub async fn revoke_blueprint_token(
+    pool: &DbPool,
+    id: i64,
+    user: UserId,
+) -> Result<bool, sqlx::Error> {
     let uid = user.get();
     sqlx::query!(
         "UPDATE blueprint_tokens
@@ -3358,38 +3378,64 @@ pub async fn revoke_blueprint_token(pool: &DbPool, id: i64, user: UserId) -> boo
     .execute(pool)
     .await
     .map(|r| r.rows_affected() > 0)
-    .unwrap_or(false)
 }
 
-/// Looks a token up by its hash and marks it used, in one statement.
+/// Looks a live token up by its hash. A read: an AI's request, a read or a
+/// write, never takes SQLite's write lock to be let in.
 ///
-/// `Some` only for a token that is not revoked **and whose user is still the
-/// owner**: the `is_owner` check is in the same `WHERE`, so a token cannot
-/// outlive its owner's flag, and there is no gap between "is it live?" and
-/// "then it was used". A revoke that lands first leaves nothing to match.
-pub async fn use_blueprint_token(pool: &DbPool, token_hash: &str) -> Option<BlueprintTokenAuth> {
-    sqlx::query!(
-        r#"UPDATE blueprint_tokens
-           SET last_used_at = datetime('now')
+/// `Ok(Some)` only for a token that is not revoked **and whose user is still
+/// the owner**: the `is_owner` check is in the same `WHERE`, so a token
+/// cannot outlive its owner's flag. `Err` is the database failing to answer,
+/// which the extractor answers `503`, never the `401` that means "revoked".
+///
+/// `last_used_at` is then written by [`touch_blueprint_token`], at most once
+/// a minute per token and best-effort, so the panel's "last used" is right
+/// to the minute.
+pub async fn use_blueprint_token(
+    pool: &DbPool,
+    token_hash: &str,
+) -> Result<Option<BlueprintTokenAuth>, sqlx::Error> {
+    let found = sqlx::query!(
+        r#"SELECT id as "id!", user_id as "user_id!", label as "label!",
+                  scope as "scope!", plan_id as "plan_id?",
+                  (last_used_at IS NULL OR last_used_at < datetime('now', '-1 minute'))
+                      as "stale!: bool"
+           FROM blueprint_tokens
            WHERE token_hash = ? AND revoked_at IS NULL
-             AND user_id IN (SELECT id FROM users WHERE is_owner = 1)
-           RETURNING id as "id!", user_id as "user_id!", label as "label!",
-                     scope as "scope!", plan_id as "plan_id?""#,
+             AND user_id IN (SELECT id FROM users WHERE is_owner = 1)"#,
         token_hash
     )
     .fetch_optional(pool)
     .await
-    .unwrap_or_else(|e| {
-        tracing::error!("use_blueprint_token: {e}");
-        None
-    })
-    .map(|r| BlueprintTokenAuth {
+    .inspect_err(|e| tracing::error!("use_blueprint_token: {e}"))?;
+    let Some(r) = found else {
+        return Ok(None);
+    };
+    if r.stale {
+        touch_blueprint_token(pool, r.id).await;
+    }
+    Ok(Some(BlueprintTokenAuth {
         id: r.id,
         user_id: r.user_id,
         label: r.label,
         scope: TokenScope::from_row(&r.scope),
         reach: PlanReach::from_row(r.plan_id),
-    })
+    }))
+}
+
+/// Marks a token used now. Best-effort: a failure is logged and the request
+/// it belongs to goes on, since "last used" is a convenience on the panel,
+/// not a gate.
+async fn touch_blueprint_token(pool: &DbPool, id: i64) {
+    if let Err(e) = sqlx::query!(
+        "UPDATE blueprint_tokens SET last_used_at = datetime('now') WHERE id = ?",
+        id
+    )
+    .execute(pool)
+    .await
+    {
+        tracing::warn!("touch_blueprint_token: {e}");
+    }
 }
 
 // ── Blueprints: what the AI routes read ────────────────────────────────────
@@ -3398,16 +3444,40 @@ pub async fn use_blueprint_token(pool: &DbPool, token_hash: &str) -> Option<Blue
 // owner's id *and* the token's reach, and both are in the WHERE: a plan the
 // token does not reach is not returned, exactly like one that does not exist.
 
+/// The names of the projects this reach covers, by name: every one of the
+/// user's for a token for every plan, empty ones included, and for a token
+/// for one plan only the project that plan is in (none once it is gone).
+pub async fn list_blueprint_projects_reached(
+    pool: &DbPool,
+    user: UserId,
+    reach: PlanReach,
+) -> Result<Vec<String>, sqlx::Error> {
+    let uid = user.get();
+    let only = reach.only();
+    sqlx::query_scalar!(
+        r#"SELECT p.name as "name!"
+           FROM blueprint_projects p
+           WHERE p.user_id = ?
+             AND (? IS NULL OR p.id IN (SELECT pl.project_id FROM blueprint_plans pl WHERE pl.id = ?))
+           ORDER BY p.name"#,
+        uid,
+        only,
+        only
+    )
+    .fetch_all(pool)
+    .await
+}
+
 /// Every plan this reach covers, across the user's projects, by project name
 /// then plan name. No payloads: this is the index.
 pub async fn list_blueprint_plans_reached(
     pool: &DbPool,
     user: UserId,
     reach: PlanReach,
-) -> Vec<BlueprintReachedPlan> {
+) -> Result<Vec<BlueprintReachedPlan>, sqlx::Error> {
     let uid = user.get();
     let only = reach.only();
-    sqlx::query!(
+    Ok(sqlx::query!(
         r#"SELECT p.name as "project!", pl.name as "name!", pl.rev as "rev!"
            FROM blueprint_plans pl
            JOIN blueprint_projects p ON p.id = pl.project_id
@@ -3418,15 +3488,14 @@ pub async fn list_blueprint_plans_reached(
         only
     )
     .fetch_all(pool)
-    .await
-    .unwrap_or_default()
+    .await?
     .into_iter()
     .map(|r| BlueprintReachedPlan {
         project: r.project,
         name: r.name,
         rev: r.rev,
     })
-    .collect()
+    .collect())
 }
 
 /// The plans of the project with this name that the reach covers, payloads
@@ -3436,10 +3505,10 @@ pub async fn list_blueprint_plans_by_name(
     user: UserId,
     project: &str,
     reach: PlanReach,
-) -> Vec<BlueprintNamedPlan> {
+) -> Result<Vec<BlueprintNamedPlan>, sqlx::Error> {
     let uid = user.get();
     let only = reach.only();
-    sqlx::query!(
+    Ok(sqlx::query!(
         r#"SELECT pl.project_id as "project_id!", pl.id as "plan_id!", pl.name as "name!",
                   pl.payload as "payload!", pl.rev as "rev!"
            FROM blueprint_plans pl
@@ -3452,8 +3521,7 @@ pub async fn list_blueprint_plans_by_name(
         only
     )
     .fetch_all(pool)
-    .await
-    .unwrap_or_default()
+    .await?
     .into_iter()
     .map(|r| BlueprintNamedPlan {
         project_id: r.project_id,
@@ -3462,7 +3530,7 @@ pub async fn list_blueprint_plans_by_name(
         payload: r.payload,
         rev: r.rev,
     })
-    .collect()
+    .collect())
 }
 
 /// One plan by its project's name and its own, if the reach covers it.
@@ -3472,10 +3540,10 @@ pub async fn get_blueprint_plan_by_name(
     project: &str,
     plan: &str,
     reach: PlanReach,
-) -> Option<BlueprintNamedPlan> {
+) -> Result<Option<BlueprintNamedPlan>, sqlx::Error> {
     let uid = user.get();
     let only = reach.only();
-    sqlx::query!(
+    Ok(sqlx::query!(
         r#"SELECT pl.project_id as "project_id!", pl.id as "plan_id!", pl.name as "name!",
                   pl.payload as "payload!", pl.rev as "rev!"
            FROM blueprint_plans pl
@@ -3488,16 +3556,14 @@ pub async fn get_blueprint_plan_by_name(
         only
     )
     .fetch_optional(pool)
-    .await
-    .ok()
-    .flatten()
+    .await?
     .map(|r| BlueprintNamedPlan {
         project_id: r.project_id,
         plan_id: r.plan_id,
         name: r.name,
         payload: r.payload,
         rev: r.rev,
-    })
+    }))
 }
 
 #[cfg(test)]
@@ -6557,10 +6623,12 @@ mod tests {
         // Rev 2 is no longer in the history: the run holds only its latest.
         assert!(get_blueprint_revision_payload(&pool, p, id, OWNER, 2)
             .await
+            .unwrap()
             .is_none());
         assert_eq!(
             get_blueprint_revision_payload(&pool, p, id, OWNER, 3)
                 .await
+                .unwrap()
                 .as_deref(),
             Some(TWO_MACHINES)
         );
@@ -6643,6 +6711,7 @@ mod tests {
             PlanReach::All,
         )
         .await
+        .unwrap()
         .unwrap();
         let author = BlueprintAuthor::Token {
             id: token,
@@ -6665,9 +6734,9 @@ mod tests {
         .unwrap();
         assert_eq!(row, (Some(token), Some("claude-laptop".to_string())));
 
-        assert!(revoke_blueprint_token(&pool, token, OWNER).await);
+        assert!(revoke_blueprint_token(&pool, token, OWNER).await.unwrap());
         assert!(
-            use_blueprint_token(&pool, "hash").await.is_none(),
+            use_blueprint_token(&pool, "hash").await.unwrap().is_none(),
             "revoked"
         );
         assert_eq!(
@@ -6755,6 +6824,7 @@ mod tests {
         assert_eq!(list_blueprint_revisions(&pool, p, id, OWNER).await.len(), 1);
         assert!(get_blueprint_revision_payload(&pool, p, id, OWNER, 1)
             .await
+            .unwrap()
             .is_some());
         assert!(latest_blueprint_author(&pool, p, id, OWNER).await.is_some());
 
@@ -6765,6 +6835,7 @@ mod tests {
                 .is_empty());
             assert!(get_blueprint_revision_payload(&pool, project, id, user, 1)
                 .await
+                .unwrap()
                 .is_none());
             assert!(latest_blueprint_author(&pool, project, id, user)
                 .await
@@ -6896,6 +6967,7 @@ mod tests {
             reach,
         )
         .await
+        .unwrap()
     }
 
     #[tokio::test]
@@ -6904,21 +6976,30 @@ mod tests {
         let id = bp_token(&pool, OWNER, "hash-one", PlanReach::All)
             .await
             .unwrap();
-        let found = use_blueprint_token(&pool, "hash-one").await.unwrap();
+        let found = use_blueprint_token(&pool, "hash-one")
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!((found.id, found.user_id), (id, OWNER.get()));
         assert_eq!(found.scope, TokenScope::Read);
         assert_eq!(found.reach, PlanReach::All);
-        assert!(use_blueprint_token(&pool, "hash-two").await.is_none());
-        assert!(use_blueprint_token(&pool, "").await.is_none());
+        assert!(use_blueprint_token(&pool, "hash-two")
+            .await
+            .unwrap()
+            .is_none());
+        assert!(use_blueprint_token(&pool, "").await.unwrap().is_none());
 
-        assert!(revoke_blueprint_token(&pool, id, OWNER).await);
-        assert!(use_blueprint_token(&pool, "hash-one").await.is_none());
+        assert!(revoke_blueprint_token(&pool, id, OWNER).await.unwrap());
+        assert!(use_blueprint_token(&pool, "hash-one")
+            .await
+            .unwrap()
+            .is_none());
         // The row is kept, and a second revoke keeps the first time.
         let first = list_blueprint_tokens(&pool, OWNER).await[0]
             .revoked_at
             .clone();
         assert!(first.is_some());
-        assert!(revoke_blueprint_token(&pool, id, OWNER).await);
+        assert!(revoke_blueprint_token(&pool, id, OWNER).await.unwrap());
         assert_eq!(
             list_blueprint_tokens(&pool, OWNER).await[0].revoked_at,
             first
@@ -6933,9 +7014,19 @@ mod tests {
         assert!(bp_token(&pool, OWNER, "same", PlanReach::All)
             .await
             .is_some());
-        assert!(bp_token(&pool, OWNER, "same", PlanReach::All)
-            .await
-            .is_none());
+        // The UNIQUE index refuses the second, and the refusal is an error,
+        // which the mint reports as "could not save that", not a token.
+        let again = create_blueprint_token(
+            &pool,
+            OWNER,
+            "label",
+            "bp_abcde",
+            "same",
+            TokenScope::Read,
+            PlanReach::All,
+        )
+        .await;
+        assert!(again.is_err(), "{again:?}");
         assert_eq!(list_blueprint_tokens(&pool, OWNER).await.len(), 1);
     }
 
@@ -6971,11 +7062,11 @@ mod tests {
             .await
             .unwrap();
         assert!(list_blueprint_tokens(&pool, alex).await.is_empty());
-        assert!(!revoke_blueprint_token(&pool, id, alex).await);
+        assert!(!revoke_blueprint_token(&pool, id, alex).await.unwrap());
         assert!(list_blueprint_tokens(&pool, OWNER).await[0]
             .revoked_at
             .is_none());
-        assert!(use_blueprint_token(&pool, "mine").await.is_some());
+        assert!(use_blueprint_token(&pool, "mine").await.unwrap().is_some());
     }
 
     /// The by-name reads take the user and the reach, and both bind: another
@@ -6993,17 +7084,25 @@ mod tests {
         // Positive controls: the owner, reaching everything.
         let got = get_blueprint_plan_by_name(&pool, OWNER, "site", "flow", all)
             .await
+            .unwrap()
             .unwrap();
         assert_eq!((got.project_id, got.plan_id, got.rev), (p, flow, 1));
         let names = |plans: Vec<BlueprintNamedPlan>| {
             plans.into_iter().map(|pl| pl.name).collect::<Vec<_>>()
         };
         assert_eq!(
-            names(list_blueprint_plans_by_name(&pool, OWNER, "site", all).await),
+            names(
+                list_blueprint_plans_by_name(&pool, OWNER, "site", all)
+                    .await
+                    .unwrap()
+            ),
             ["flow", "notes"]
         );
         assert_eq!(
-            list_blueprint_plans_reached(&pool, OWNER, all).await.len(),
+            list_blueprint_plans_reached(&pool, OWNER, all)
+                .await
+                .unwrap()
+                .len(),
             2
         );
 
@@ -7011,18 +7110,26 @@ mod tests {
         assert!(
             get_blueprint_plan_by_name(&pool, OWNER, "site", "flow", only)
                 .await
+                .unwrap()
                 .is_none()
         );
         assert!(
             get_blueprint_plan_by_name(&pool, OWNER, "site", "notes", only)
                 .await
+                .unwrap()
                 .is_some()
         );
         assert_eq!(
-            names(list_blueprint_plans_by_name(&pool, OWNER, "site", only).await),
+            names(
+                list_blueprint_plans_by_name(&pool, OWNER, "site", only)
+                    .await
+                    .unwrap()
+            ),
             ["notes"]
         );
-        let reached = list_blueprint_plans_reached(&pool, OWNER, only).await;
+        let reached = list_blueprint_plans_reached(&pool, OWNER, only)
+            .await
+            .unwrap();
         assert_eq!(reached.len(), 1);
         assert_eq!(
             (reached[0].project.as_str(), reached[0].name.as_str()),
@@ -7034,13 +7141,16 @@ mod tests {
             assert!(
                 get_blueprint_plan_by_name(&pool, alex, "site", "notes", reach)
                     .await
+                    .unwrap()
                     .is_none()
             );
             assert!(list_blueprint_plans_by_name(&pool, alex, "site", reach)
                 .await
+                .unwrap()
                 .is_empty());
             assert!(list_blueprint_plans_reached(&pool, alex, reach)
                 .await
+                .unwrap()
                 .is_empty());
         }
 
@@ -7049,7 +7159,231 @@ mod tests {
         assert!(
             get_blueprint_plan_by_name(&pool, OWNER, "other", "flow", all)
                 .await
+                .unwrap()
                 .is_none()
+        );
+    }
+
+    // ── Blueprints: reads that are reads, and errors that are errors ───────
+
+    /// A file database (the lock below needs two connections) whose pool
+    /// waits at most 200 ms for a lock.
+    async fn file_pool(name: &str) -> (DbPool, std::path::PathBuf) {
+        let path = std::env::temp_dir().join(format!(
+            "bp-{name}-{}-{}.db",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        let options = SqliteConnectOptions::from_str(&format!("sqlite:{}", path.display()))
+            .unwrap()
+            .create_if_missing(true)
+            .busy_timeout(std::time::Duration::from_millis(200));
+        let pool = SqlitePoolOptions::new()
+            .max_connections(2)
+            .connect_with(options)
+            .await
+            .unwrap();
+        run_migrations(&pool).await;
+        (pool, path)
+    }
+
+    /// The token check reads. While another connection holds the write lock,
+    /// a token is still let in, fresh or due a touch, and the touch it is
+    /// due fails quietly rather than failing the request.
+    #[tokio::test]
+    async fn test_a_token_is_looked_up_without_the_write_lock() {
+        use sqlx::Connection;
+        let (pool, path) = file_pool("lock").await;
+        bp_token(&pool, OWNER, "fresh", PlanReach::All)
+            .await
+            .unwrap();
+        bp_token(&pool, OWNER, "due", PlanReach::All).await.unwrap();
+        assert!(use_blueprint_token(&pool, "fresh").await.unwrap().is_some());
+
+        let mut writer = sqlx::SqliteConnection::connect(&format!("sqlite:{}", path.display()))
+            .await
+            .unwrap();
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut writer)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE users SET name = name")
+            .execute(&mut writer)
+            .await
+            .unwrap();
+
+        assert!(use_blueprint_token(&pool, "fresh").await.unwrap().is_some());
+        assert!(use_blueprint_token(&pool, "due").await.unwrap().is_some());
+        assert!(use_blueprint_token(&pool, "nope").await.unwrap().is_none());
+
+        sqlx::query("ROLLBACK").execute(&mut writer).await.unwrap();
+        drop(writer);
+        pool.close().await;
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// `last_used_at` is written at most once a minute per token.
+    #[tokio::test]
+    async fn test_last_used_is_touched_at_most_once_a_minute() {
+        let pool = test_pool().await;
+        let id = bp_token(&pool, OWNER, "t", PlanReach::All).await.unwrap();
+        let last = || async {
+            sqlx::query_scalar::<_, Option<String>>(
+                "SELECT last_used_at FROM blueprint_tokens WHERE id = ?",
+            )
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        };
+        let set = |at: &'static str| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query(&format!(
+                    "UPDATE blueprint_tokens SET last_used_at = {at} WHERE id = ?"
+                ))
+                .bind(id)
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+        };
+        assert_eq!(last().await, None);
+        use_blueprint_token(&pool, "t").await.unwrap().unwrap();
+        assert!(last().await.is_some(), "the first use marks it");
+
+        set("datetime('now', '-30 seconds')").await;
+        let before = last().await;
+        use_blueprint_token(&pool, "t").await.unwrap().unwrap();
+        assert_eq!(last().await, before, "within the minute: not written");
+
+        set("datetime('now', '-2 minutes')").await;
+        let before = last().await;
+        use_blueprint_token(&pool, "t").await.unwrap().unwrap();
+        assert_ne!(last().await, before, "after it: written");
+    }
+
+    /// A database that cannot answer is an error, never the "no such row"
+    /// that the routes would answer `401` or `404`.
+    #[tokio::test]
+    async fn test_a_database_error_is_not_read_as_a_missing_row() {
+        let pool = test_pool().await;
+        let p = bp_project(&pool, "site", OWNER).await;
+        let id = bp_plan(&pool, p, "flow", OWNER).await;
+        bp_token(&pool, OWNER, "t", PlanReach::All).await.unwrap();
+        pool.close().await;
+
+        assert!(use_blueprint_token(&pool, "t").await.is_err());
+        assert!(try_get_blueprint_plan(&pool, p, id, OWNER).await.is_err());
+        assert!(get_blueprint_revision_payload(&pool, p, id, OWNER, 1)
+            .await
+            .is_err());
+        assert!(
+            list_blueprint_projects_reached(&pool, OWNER, PlanReach::All)
+                .await
+                .is_err()
+        );
+        assert!(list_blueprint_plans_reached(&pool, OWNER, PlanReach::All)
+            .await
+            .is_err());
+        assert!(
+            list_blueprint_plans_by_name(&pool, OWNER, "site", PlanReach::All)
+                .await
+                .is_err()
+        );
+        assert!(
+            get_blueprint_plan_by_name(&pool, OWNER, "site", "flow", PlanReach::All)
+                .await
+                .is_err()
+        );
+        assert!(revoke_blueprint_token(&pool, 1, OWNER).await.is_err());
+        assert_eq!(
+            save_blueprint_plan(
+                &pool,
+                p,
+                id,
+                OWNER,
+                blueprint_doc::EMPTY_PLAN,
+                1,
+                &BlueprintAuthor::Browser
+            )
+            .await,
+            BlueprintSaveOutcome::Failed
+        );
+    }
+
+    /// A save that fails part-way is `Failed`, and leaves the plan as it was.
+    #[tokio::test]
+    async fn test_a_save_the_database_refuses_is_failed_not_missing() {
+        let pool = test_pool().await;
+        let p = bp_project(&pool, "site", OWNER).await;
+        let id = bp_plan(&pool, p, "flow", OWNER).await;
+        sqlx::query(
+            "CREATE TRIGGER no_revisions BEFORE INSERT ON blueprint_revisions
+             BEGIN SELECT RAISE(ABORT, 'refused for the test'); END",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let saved = save_blueprint_plan(
+            &pool,
+            p,
+            id,
+            OWNER,
+            blueprint_doc::EMPTY_PLAN,
+            1,
+            &BlueprintAuthor::Token {
+                id: 1,
+                label: "t".into(),
+            },
+        )
+        .await;
+        assert_eq!(saved, BlueprintSaveOutcome::Failed);
+        assert_eq!(
+            get_blueprint_plan(&pool, p, id, OWNER).await.unwrap().rev,
+            1
+        );
+    }
+
+    /// The project list an AI token sees: every project for a token for every
+    /// plan, only its plan's project for a token for one, none once that
+    /// plan is gone.
+    #[tokio::test]
+    async fn test_projects_reached_follow_the_tokens_reach() {
+        let pool = test_pool().await;
+        let site = bp_project(&pool, "site", OWNER).await;
+        bp_project(&pool, "empty", OWNER).await;
+        let other = bp_project(&pool, "other", OWNER).await;
+        let flow = bp_plan(&pool, site, "flow", OWNER).await;
+        bp_plan(&pool, other, "x", OWNER).await;
+        let alex = UserId(create_user(&pool, "alex", "hash").await.unwrap());
+        bp_project(&pool, "alexs", alex).await;
+
+        assert_eq!(
+            list_blueprint_projects_reached(&pool, OWNER, PlanReach::All)
+                .await
+                .unwrap(),
+            ["empty", "other", "site"]
+        );
+        assert_eq!(
+            list_blueprint_projects_reached(&pool, OWNER, PlanReach::Only(flow))
+                .await
+                .unwrap(),
+            ["site"]
+        );
+        assert!(
+            list_blueprint_projects_reached(&pool, alex, PlanReach::Only(flow))
+                .await
+                .unwrap()
+                .is_empty(),
+            "another user's plan reaches nothing"
+        );
+        assert!(delete_blueprint_plan(&pool, site, flow, OWNER).await);
+        assert!(
+            list_blueprint_projects_reached(&pool, OWNER, PlanReach::Only(flow))
+                .await
+                .unwrap()
+                .is_empty()
         );
     }
 }

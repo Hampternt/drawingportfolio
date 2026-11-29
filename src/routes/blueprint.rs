@@ -37,7 +37,7 @@
 use crate::{
     blueprint_doc::{self, Outline, Summary},
     db,
-    middleware::{OptionalAdmin, OptionalOwner, RequireOwner},
+    middleware::{db_unavailable, OptionalAdmin, OptionalOwner, RequireOwner},
     models::{
         BlueprintAuthor, BlueprintNameOutcome, BlueprintPlanSummary, BlueprintProject,
         BlueprintRevision, BlueprintSaveOutcome, UserId,
@@ -507,8 +507,13 @@ async fn plan_rev(
     let (Some(owner), Some(pid), Some(plid)) = (owner, path_id(&project), path_id(&plan)) else {
         return not_found();
     };
-    let Some(plan) = db::get_blueprint_plan(&state.pool, pid, plid, owner).await else {
-        return not_found();
+    let plan = match db::try_get_blueprint_plan(&state.pool, pid, plid, owner).await {
+        Ok(Some(plan)) => plan,
+        Ok(None) => return not_found(),
+        Err(e) => {
+            tracing::error!("plan_rev: {e}");
+            return db_unavailable();
+        }
     };
     let by = saved_by(&state, pid, plid, owner).await;
     (
@@ -605,6 +610,7 @@ async fn save_plan(
         ),
         BlueprintSaveOutcome::Stale(rev) => stale(&state, pid, plid, owner, rev).await,
         BlueprintSaveOutcome::Missing => not_found(),
+        BlueprintSaveOutcome::Failed => db_unavailable(),
     }
 }
 
@@ -729,11 +735,15 @@ async fn revert_plan(
     else {
         return not_found();
     };
-    let Some(payload) =
-        db::get_blueprint_revision_payload(&state.pool, pid, plid, owner, of_rev).await
-    else {
-        return not_found();
-    };
+    let payload =
+        match db::get_blueprint_revision_payload(&state.pool, pid, plid, owner, of_rev).await {
+            Ok(Some(payload)) => payload,
+            Ok(None) => return not_found(),
+            Err(e) => {
+                tracing::error!("revert_plan: {e}");
+                return db_unavailable();
+            }
+        };
     let Some(if_rev) = if_match(&headers) else {
         return json_error(
             StatusCode::PRECONDITION_REQUIRED,
@@ -758,6 +768,7 @@ async fn revert_plan(
         ),
         BlueprintSaveOutcome::Stale(rev) => stale(&state, pid, plid, owner, rev).await,
         BlueprintSaveOutcome::Missing => not_found(),
+        BlueprintSaveOutcome::Failed => db_unavailable(),
     }
 }
 
@@ -1988,5 +1999,45 @@ mod tests {
         );
         let (status, _, _) = send(&w.app, get(&format!("{page}/outline"), Some(OWNER))).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    /// A save or a revert the database refuses is `503`, "try again", which
+    /// the editor retries. Never the `404` that reads as "the plan is gone".
+    #[tokio::test]
+    async fn test_a_save_or_revert_the_database_refuses_is_a_503() {
+        let w = world().await;
+        let uri = format!("/api/blueprints/{}/{}", w.pid, w.plid);
+        // A browser save may update its run's revision row rather than add
+        // one, so both are refused.
+        for on in ["INSERT", "UPDATE"] {
+            sqlx::query(&format!(
+                "CREATE TRIGGER no_revision_{on} BEFORE {on} ON blueprint_revisions
+                 BEGIN SELECT RAISE(ABORT, 'refused for the test'); END"
+            ))
+            .execute(&w.pool)
+            .await
+            .unwrap();
+        }
+        let resp = w
+            .app
+            .clone()
+            .oneshot(put(&uri, Some(OWNER), Some("1"), blueprint_doc::EMPTY_PLAN))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(resp.headers()["retry-after"], "5");
+        let revert = Request::builder()
+            .method("POST")
+            .uri(format!("{uri}/revert/1"))
+            .header("cookie", OWNER)
+            .header("if-match", "1")
+            .body(Body::empty())
+            .unwrap();
+        let (status, _, _) = send(&w.app, revert).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        let plan = db::get_blueprint_plan(&w.pool, w.pid, w.plid, w.owner)
+            .await
+            .unwrap();
+        assert_eq!(plan.rev, 1, "nothing was written");
     }
 }

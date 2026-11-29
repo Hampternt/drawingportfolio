@@ -30,7 +30,7 @@ use super::blueprint::{if_match, json_error, with_etag};
 use crate::{
     blueprint_doc::{self, Outline},
     db,
-    middleware::BlueprintToken,
+    middleware::{db_unavailable, BlueprintToken},
     models::{BlueprintAuthor, BlueprintNamedPlan, BlueprintSaveOutcome, PlanReach, TokenScope},
     AppState,
 };
@@ -48,6 +48,12 @@ use std::sync::Arc;
 
 /// Where these routes live. The index builds every link from it.
 const BASE: &str = "/api/blueprints/ai";
+
+/// A database error, logged, as the `503` that says "try again".
+fn busy(what: &str, e: sqlx::Error) -> Response {
+    tracing::error!("{what}: {e}");
+    db_unavailable()
+}
 
 /// The one `404`: out of the token's reach, or not there at all. The two are
 /// deliberately indistinguishable.
@@ -101,19 +107,25 @@ struct IndexPlan {
 /// token for one plan lists that plan's project and nothing else, or nothing
 /// at all once its plan is gone.
 async fn index(token: BlueprintToken, State(state): State<Arc<AppState>>) -> Response {
-    let mut projects: Vec<IndexProject> = match token.reach {
-        PlanReach::All => db::list_blueprint_projects(&state.pool, token.owner)
-            .await
-            .into_iter()
-            .map(|p| IndexProject {
-                outline: format!("{BASE}/{}/outline.md", p.name),
-                name: p.name,
-                plans: Vec::new(),
-            })
-            .collect(),
-        PlanReach::Only(_) => Vec::new(),
+    let names =
+        match db::list_blueprint_projects_reached(&state.pool, token.owner, token.reach).await {
+            Ok(names) => names,
+            Err(e) => return busy("index", e),
+        };
+    let plans = match db::list_blueprint_plans_reached(&state.pool, token.owner, token.reach).await
+    {
+        Ok(plans) => plans,
+        Err(e) => return busy("index", e),
     };
-    for plan in db::list_blueprint_plans_reached(&state.pool, token.owner, token.reach).await {
+    let mut projects: Vec<IndexProject> = names
+        .into_iter()
+        .map(|name| IndexProject {
+            outline: format!("{BASE}/{name}/outline.md"),
+            name,
+            plans: Vec::new(),
+        })
+        .collect();
+    for plan in plans {
         let at = match projects.iter().position(|p| p.name == plan.project) {
             Some(at) => at,
             None => {
@@ -196,16 +208,27 @@ async fn project_outline(
     Path(project): Path<String>,
 ) -> Response {
     let plans =
-        db::list_blueprint_plans_by_name(&state.pool, token.owner, &project, token.reach).await;
+        match db::list_blueprint_plans_by_name(&state.pool, token.owner, &project, token.reach)
+            .await
+        {
+            Ok(plans) => plans,
+            Err(e) => return busy("project_outline", e),
+        };
     if plans.is_empty() {
         // Nothing to outline. Only a token for every plan may learn that the
-        // project exists and is empty; a token for one plan is told what it
-        // is told about any project its plan is not in.
-        let exists = token.reach == PlanReach::All
-            && db::list_blueprint_projects(&state.pool, token.owner)
-                .await
-                .iter()
-                .any(|p| p.name == project);
+        // project exists and is empty; a token for one plan reaches only its
+        // plan's project, which is never empty, and is told what it is told
+        // about any project its plan is not in.
+        let exists = match db::list_blueprint_projects_reached(
+            &state.pool,
+            token.owner,
+            token.reach,
+        )
+        .await
+        {
+            Ok(names) => names.contains(&project),
+            Err(e) => return busy("project_outline", e),
+        };
         return if exists {
             markdown(format!("# {project}\nno plans yet\n"))
         } else {
@@ -225,11 +248,18 @@ async fn plan_outline(
     State(state): State<Arc<AppState>>,
     Path((project, plan)): Path<(String, String)>,
 ) -> Response {
-    let Some(plan) =
-        db::get_blueprint_plan_by_name(&state.pool, token.owner, &project, &plan, token.reach)
-            .await
-    else {
-        return not_found();
+    let plan = match db::get_blueprint_plan_by_name(
+        &state.pool,
+        token.owner,
+        &project,
+        &plan,
+        token.reach,
+    )
+    .await
+    {
+        Ok(Some(plan)) => plan,
+        Ok(None) => return not_found(),
+        Err(e) => return busy("plan_outline", e),
     };
     let plans = vec![MdPlan::new(&project, plan)];
     markdown(OutlineMdTemplate { plans }.render().unwrap())
@@ -255,11 +285,14 @@ async fn plan_json(
     let Some(name) = file.strip_suffix(".json") else {
         return not_found();
     };
-    let Some(plan) =
-        db::get_blueprint_plan_by_name(&state.pool, token.owner, &project, name, token.reach).await
-    else {
-        return not_found();
-    };
+    let plan =
+        match db::get_blueprint_plan_by_name(&state.pool, token.owner, &project, name, token.reach)
+            .await
+        {
+            Ok(Some(plan)) => plan,
+            Ok(None) => return not_found(),
+            Err(e) => return busy("plan_json", e),
+        };
     let Some(body) = blueprint_doc::export_without_layout(&plan.payload) else {
         tracing::error!("blueprint plan {} is not a JSON object", plan.plan_id);
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
@@ -365,11 +398,14 @@ async fn put_plan_json(
     let Some(name) = file.strip_suffix(".json") else {
         return not_found();
     };
-    let Some(plan) =
-        db::get_blueprint_plan_by_name(&state.pool, token.owner, &project, name, token.reach).await
-    else {
-        return not_found();
-    };
+    let plan =
+        match db::get_blueprint_plan_by_name(&state.pool, token.owner, &project, name, token.reach)
+            .await
+        {
+            Ok(Some(plan)) => plan,
+            Ok(None) => return not_found(),
+            Err(e) => return busy("plan_json", e),
+        };
     if token.scope != TokenScope::Write {
         return json_error(
             StatusCode::FORBIDDEN,
@@ -444,6 +480,7 @@ async fn put_plan_json(
             .into_response(),
         BlueprintSaveOutcome::Stale(rev) => stale(rev),
         BlueprintSaveOutcome::Missing => not_found(),
+        BlueprintSaveOutcome::Failed => db_unavailable(),
     }
 }
 
@@ -1227,7 +1264,9 @@ mod tests {
             .fetch_one(&w.pool)
             .await
             .unwrap();
-        assert!(db::revoke_blueprint_token(&w.pool, id, w.owner).await);
+        assert!(db::revoke_blueprint_token(&w.pool, id, w.owner)
+            .await
+            .unwrap());
         let a = ai_put(&w, SCRATCH_JSON, &token, "\"1\"", TWO_MACHINES).await;
         assert_eq!(a.status, StatusCode::UNAUTHORIZED);
         assert_eq!(stored(&w, w.scratch).await, before);
@@ -1666,5 +1705,34 @@ mod tests {
         )
         .await;
         assert!(html.body.contains("fine\n\n## problems"), "{}", html.body);
+    }
+
+    /// A database that cannot answer is `503` with `Retry-After`: at the
+    /// token gate, before anything else, and on a write it refuses. Never the
+    /// `401` that tells an AI its token is dead, nor the `404` of a gone plan.
+    #[tokio::test]
+    async fn test_a_database_that_cannot_answer_is_a_503_not_a_401_or_404() {
+        let w = world().await;
+        let token = mint_as_owner(&w, "writer", "write", "").await;
+        sqlx::query(
+            "CREATE TRIGGER no_revisions BEFORE INSERT ON blueprint_revisions
+             BEGIN SELECT RAISE(ABORT, 'refused for the test'); END",
+        )
+        .execute(&w.pool)
+        .await
+        .unwrap();
+        let before = stored(&w, w.scratch).await;
+        let a = ai_put(&w, SCRATCH_JSON, &token, "\"1\"", TWO_MACHINES).await;
+        assert_eq!(a.status, StatusCode::SERVICE_UNAVAILABLE, "{}", a.body);
+        assert_eq!(a.header("retry-after"), "5");
+        assert_eq!(stored(&w, w.scratch).await, before);
+
+        w.pool.close().await;
+        for uri in ROUTES {
+            let a = ai(&w, uri, &token).await;
+            assert_eq!(a.status, StatusCode::SERVICE_UNAVAILABLE, "{uri}");
+            assert_eq!(a.header("retry-after"), "5", "{uri}");
+            assert!(a.body.contains("try again"), "{uri}");
+        }
     }
 }

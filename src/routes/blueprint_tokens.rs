@@ -126,6 +126,7 @@ fn error_text(code: Option<&str>) -> &'static str {
         Some("label") => "A label is 1 to 64 characters, so you can tell the token apart later.",
         Some("scope") => "Pick read or write.",
         Some("plan") => "That plan is not one of yours. Pick one from the list, or all plans.",
+        Some("failed") => "Could not save that. Nothing changed: try again in a moment.",
         _ => "",
     }
 }
@@ -228,8 +229,9 @@ async fn mint(
         },
     };
     let minted = blueprint_token::mint();
-    // The INSERT itself checks that a named plan is the owner's.
-    if db::create_blueprint_token(
+    // The INSERT itself checks that a named plan is the owner's. The token
+    // is shown only once its row is committed.
+    match db::create_blueprint_token(
         &state.pool,
         owner,
         label,
@@ -239,9 +241,13 @@ async fn mint(
         reach,
     )
     .await
-    .is_none()
     {
-        return refused("plan");
+        Ok(Some(_)) => {}
+        Ok(None) => return refused("plan"),
+        Err(e) => {
+            tracing::error!("could not mint a Blueprints token: {e}");
+            return refused("failed");
+        }
     }
     let shown = MintedView {
         label: label.to_string(),
@@ -264,10 +270,15 @@ async fn revoke(
     let Some(id) = path_id(&id) else {
         return not_found();
     };
-    if db::revoke_blueprint_token(&state.pool, id, owner).await {
-        Redirect::to(PAGE).into_response()
-    } else {
-        not_found()
+    match db::revoke_blueprint_token(&state.pool, id, owner).await {
+        Ok(true) => Redirect::to(PAGE).into_response(),
+        Ok(false) => not_found(),
+        // Loud: revoke is what the owner reaches for when a token has leaked,
+        // and a silent failure leaves it working.
+        Err(e) => {
+            tracing::error!("could not revoke Blueprints token {id}: {e}");
+            refused("failed")
+        }
     }
 }
 
@@ -481,6 +492,10 @@ mod tests {
             ),
             ("names, not indexes", "Names, not indexes"),
             ("a rename changes the URL", "A rename changes the URL"),
+            (
+                "a 503 is a busy database, not a dead token",
+                "A `503` means\n  the site's database is busy",
+            ),
         ] {
             assert!(SNIPPET.contains(words), "the snippet lost: {point}");
         }
@@ -911,5 +926,48 @@ mod tests {
         assert!(a
             .body
             .contains(r#"<td class="bp-toklist__gone">plan deleted · reaches nothing</td>"#));
+    }
+
+    /// A mint the database refuses shows no token and says so; a revoke it
+    /// refuses says so too and leaves the token as it was, never a silent
+    /// 404 that looks like success.
+    #[tokio::test]
+    async fn test_a_mint_or_revoke_the_database_refuses_says_so() {
+        let w = world().await;
+        let token = mint_as_owner(&w, "laptop", "read", "").await;
+        let id = db::list_blueprint_tokens(&w.pool, w.owner).await[0].id;
+        for sql in [
+            "CREATE TRIGGER no_mint BEFORE INSERT ON blueprint_tokens
+             BEGIN SELECT RAISE(ABORT, 'refused for the test'); END",
+            "CREATE TRIGGER no_revoke BEFORE UPDATE ON blueprint_tokens
+             BEGIN SELECT RAISE(ABORT, 'refused for the test'); END",
+        ] {
+            sqlx::query(sql).execute(&w.pool).await.unwrap();
+        }
+
+        let a = post_form(&w.app, PAGE, Some(OWNER), "label=x&scope=read&plan=").await;
+        assert_eq!(a.status, StatusCode::SEE_OTHER);
+        assert_eq!(a.header("location"), "/blueprints/tokens?error=failed");
+        assert!(!a.body.contains("bp_"));
+        let page = get_with(
+            &w.app,
+            "/blueprints/tokens?error=failed",
+            &[("cookie", OWNER)],
+        )
+        .await;
+        assert!(page.body.contains("Could not save that. Nothing changed"));
+
+        let revoke = format!("/blueprints/tokens/{id}/revoke");
+        let a = post_form(&w.app, &revoke, Some(OWNER), "").await;
+        assert_eq!(a.status, StatusCode::SEE_OTHER);
+        assert_eq!(a.header("location"), "/blueprints/tokens?error=failed");
+        let still = get_with(
+            &w.app,
+            "/api/blueprints/ai/",
+            &[("authorization", &format!("Bearer {token}"))],
+        )
+        .await;
+        assert_eq!(still.status, StatusCode::OK, "the token is still live");
+        assert_eq!(token_rows(&w.pool).await, 1);
     }
 }

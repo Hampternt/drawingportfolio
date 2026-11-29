@@ -284,6 +284,22 @@ fn token_refused() -> axum::response::Response {
         .into_response()
 }
 
+/// The answer when the database could not answer: `503` with `Retry-After`,
+/// "try again shortly". Never the `401` ("revoked") or `404` ("gone") that a
+/// lookup's `None` would read as: those tell an AI to stop and the editor
+/// that its plan was deleted. Decided before any plan is looked up, so it
+/// says no more about what exists than the `401` does.
+pub fn db_unavailable() -> axum::response::Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [(header::RETRY_AFTER, "5")],
+        Json(serde_json::json!({
+            "errors": ["the database is busy: try again in a few seconds"]
+        })),
+    )
+        .into_response()
+}
+
 /// The token an `Authorization: Bearer <token>` header carries, if it is
 /// shaped like one. The scheme's case does not matter (RFC 9110); everything
 /// about the token does.
@@ -306,16 +322,21 @@ impl FromRequestParts<Arc<AppState>> for BlueprintToken {
             return Err(token_refused());
         };
         match db::use_blueprint_token(&state.pool, &blueprint_token::hash(token)).await {
-            Some(t) => Ok(BlueprintToken {
+            Ok(Some(t)) => Ok(BlueprintToken {
                 id: t.id,
                 label: t.label,
                 scope: t.scope,
                 reach: t.reach,
                 owner: UserId(t.user_id),
             }),
-            None => {
+            Ok(None) => {
                 tracing::warn!("refused an AI request with an unknown or revoked token");
                 Err(token_refused())
+            }
+            // db.rs logs the error itself; nothing here formats anything.
+            Err(_) => {
+                tracing::warn!("answered an AI request 503: the token lookup failed");
+                Err(db_unavailable())
             }
         }
     }
@@ -529,6 +550,7 @@ mod tests {
         let id =
             crate::db::create_blueprint_token(pool, owner, label, &m.prefix, &m.hash, scope, reach)
                 .await
+                .unwrap()
                 .expect("token stored");
         (m.token, id)
     }
@@ -578,7 +600,9 @@ mod tests {
 
         let (revoked, revoked_id) = minted(&pool, "old", TokenScope::Read, PlanReach::All).await;
         let owner = UserId(crate::db::get_owner_user_id(&pool).await.unwrap());
-        assert!(crate::db::revoke_blueprint_token(&pool, revoked_id, owner).await);
+        assert!(crate::db::revoke_blueprint_token(&pool, revoked_id, owner)
+            .await
+            .unwrap());
         let never_minted = blueprint_token::mint().token;
 
         let cases: Vec<(&str, Vec<(&str, String)>)> = vec![
@@ -690,7 +714,9 @@ mod tests {
         let row = &crate::db::list_blueprint_tokens(&pool, owner).await[0];
         assert!(row.last_used_at.is_some(), "a request marks it used");
 
-        assert!(crate::db::revoke_blueprint_token(&pool, id, owner).await);
+        assert!(crate::db::revoke_blueprint_token(&pool, id, owner)
+            .await
+            .unwrap());
         assert_eq!(
             ai(&app, &[("authorization", &bearer)]).await.0,
             StatusCode::UNAUTHORIZED
@@ -734,6 +760,7 @@ mod tests {
             PlanReach::All,
         )
         .await
+        .unwrap()
         .expect("stored");
         let planted = format!("Bearer {}", m.token);
         assert_eq!(

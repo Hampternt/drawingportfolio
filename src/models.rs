@@ -543,6 +543,10 @@ pub enum BlueprintSaveOutcome {
     Stale(i64),
     /// No such plan for this user.
     Missing,
+    /// The database could not answer (busy past its timeout, or an I/O
+    /// error). Nothing was written. Never read as `Missing`: the routes
+    /// answer it `503`, "try again", not `404`, "the plan is gone".
+    Failed,
 }
 
 /// Who wrote a revision of a plan. Every accepted save names one, and
