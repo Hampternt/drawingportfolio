@@ -1,10 +1,7 @@
 # Blueprints part 2 — review fixes, and JSON input hardening
 
-**Status:** approved 2026-11-29; built, independent checks running. The hotfix
-is on `fix/json-input-hardening` (not merged or pushed: that waits for the
-owner); part 2 on `kepler/29-feat/blueprint-planner-2`.
-Follows `docs/manifests/2026-11-28-blueprints-ai-api.md` (S4–S6), whose
-required review found 27 problems. Two parts, on two branches (see Decisions).
+**Status:** built 2026-11-29; every check passed. Waiting for the owner: the
+hotfix's merge into `master` (it deploys), and the test of part 2.
 
 ## Goal
 
@@ -141,9 +138,8 @@ Taken as recommended (the fix is clear):
   `master`). The sweep covers `src/` and `drinkinggame/src/`, and the report
   lists each place found, including the ones judged safe and why. Its tests
   must fail on `origin/master` without the fix; that run is quoted, as the
-  evidence that `master` was affected. On `origin/master` the deep-input
-  test aborts the whole test binary rather than failing, so it is run
-  filtered on its own and the abort is what gets quoted.
+  evidence that `master` was affected. The held-back tests are run on
+  `origin/master` one at a time, filtered, and quoted outside the repo.
 - **Findings by area**, for the builders (ids as in the files above):
   - JSON and the plan document: F0 (hardening), F5 (validator and editor
     agree), F1 and F7 (`outline.md` one line per node), F17 (outline speed),
@@ -229,3 +225,184 @@ still apply, and these cover what changed):
    you reload.
 6. With a write token, PUT a plan, then revert it from History, then revert
    the revert: the plan is back each time, and History lists all three.
+
+## Built
+
+*Written 2026-11-29, at handover.* One builder (this session), each part then
+checked by independent agents that had not written it. Nothing is pushed;
+nothing is merged into `master`.
+
+### The hotfix: `fix/json-input-hardening`
+
+Two commits on `origin/master` (`c1fa2d2`), worded as "JSON input hardening"
+as decided:
+
+- `6b2f632`: `src/safe_json.rs`; the passkey routes, the sorting paste, its
+  order numbers, saved state and rules, and the plan validator read through
+  it; route tests for a document using the reserved key; the guard
+  `tests/json_input.rs`; the rule in `CLAUDE.md`.
+- `6597c7d`: from the checks. The guard reads statements rather than lines
+  (it had missed sqlx's `JsonValue` alias, attributes rustfmt wraps, and a
+  few other reader shapes), and `/docs` was dated 2026-11-19 beside the new
+  count.
+
+**Evidence that `master` was affected**, run before the fix with the tests
+written first: the nine reserved-key route tests failed on unfixed code, and
+so did each held-back test (see below). The runs are saved outside the repo
+with the findings.
+
+**Checks** (each passed): the reproductions on a debug and a release build
+at every entry point, and on stored rows written before the fix; an
+independent sweep of `src/`, `drinkinggame/src/` and webauthn-rs for any way
+in (webauthn-rs reads a passkey's client data into a `Value` itself, which
+the check before the ceremony covers; CBOR has no such reading); and a
+regression pass: a differential of 20 031 documents against serde_json's own
+reader with no difference, passkey register and login with a virtual
+authenticator, the sorting board, and the Blueprints editor in headless
+Chrome.
+
+**Held back until the deploy is live:** the full explanation and the tests
+that show it. They are a patch outside the repo
+(`review-fixes-wip/hotfix/0002-followup.patch` in this worktree's git
+directory) and a local-only branch,
+`local/json-hardening-followup-2-DO-NOT-PUSH` (the one without `-2` is
+superseded). The patch applies to `6597c7d` and gives 1398 tests.
+
+**Full gate** on `6597c7d` (`./scripts/verify.sh`; 20 clippy `warning:`
+lines, as before):
+
+```
+=== cargo fmt --check
+=== cargo clippy
+=== cargo test
+test result: ok. 418 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.37s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.32s
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 709 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.99s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 255 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 19.36s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+=== node --check (static JS)
+=== node (the board suites)
+ok   docs/design/sorting-live/src/model.test.js — passed 265/265 checks
+ok   docs/design/sorting-live/src/board.test.js — passed 193/193 checks
+ok   tests/js/blueprint-model.test.js — 413 checks, all passed
+VERIFY OK — fmt, clippy, tests, JS syntax, board suites all clean.
+```
+
+That is 1392 tests.
+
+**For the owner:** merging into `master` deploys it. Merge these exact
+commits (a merge, no squash or rebase): `kepler/29-feat/blueprint-planner-2`
+already contains them.
+
+### Part 2: `kepler/29-feat/blueprint-planner-2`
+
+Fast-forwarded from `kepler/29-feat/blueprint-planner` at `c6cb152`, with the
+hotfix merged in twice (`fb57825`, `31fcd18`). Every finding was fixed at its
+cause with a test that fails without the fix.
+
+| Findings | Commit | What |
+|---|---|---|
+| F0, F5 | `9cc86ce` | `safe_json::top_level` for the export, the AI body and the stored layout; an AI write using the reserved key is a 400; the editor's `validate()` refuses it too (shared fixture, carried as JSON text) |
+| F1, F7, F15, F16, F17 | `1a65d65` | `outline.md` one line per node; `node_size` splits on JavaScript's `\s`; positions past ±100 000 u placed again; outline indexes its wires |
+| F2, F4, F10, F12, F13, F26 | `35dc5e9` | the token check is a read; a database error is a 503 with `Retry-After`; mint and revoke say when they fail; every AI read takes the reach |
+| F9, F24, F11, F22, F25 | `6dfec6f` | every path under the prefix is the gate's; dot segments and escapes refused before the lookup; the log guard reads whole macro calls |
+| F14, the six transactions | `bce942e` | the backfill heals a plan with no revision at its rev; `begin_immediate` |
+| F8, F18, F6, F19, F20, F21, F3 | `6544624` | teardown on a history restore; `issueRequest(false)`; reverts end cleanly; typed text survives a pause; the token leaves the bfcache |
+| F23, F26 (docs) | `97dd609` | `CLAUDE.md` |
+
+**Found by the independent checks, and fixed:**
+
+- `573ea47` (high): checking a plan cost wires × type-label length, so one
+  stored plan well under 1 MB took minutes and gigabytes on every save, AI
+  write, `outline.md` and plan page (5 000 wires on two 50 000-character
+  labels: 139 s and a 500 MB answer). Now 0.2 s and under 2 MB; at the 1 MB
+  cap under a second. Labels in the lines that repeat them per wire are cut
+  at 120 characters. `288c42e` does the same for the editor, where the same
+  plan took 32.5 s per check (now 14 ms).
+- `9aa6556`: the teardown on Back had let a navigation straight back into
+  the same plan go before its save was answered; and two revert endings
+  (a waiting navigation that fails; neither answer arriving).
+- `580ad00`, `bb60979`, `38340de`: "last used" never stamped after a revoke;
+  the bare `/api/blueprints/ai`, outside nginx's limit, looks no token up;
+  the touch does not hold the request, and only one is out at a time, so a
+  busy database cannot fill the pool with them.
+- `fa3425f`: a revert that lands after the page has gone releases the
+  requests waiting on it.
+
+**Checks** (all four passed on their last run; each new problem above was
+rechecked after its fix):
+
+- **The editor, in headless Chrome**, before and after each finding: Back
+  stops the poll; Delete asks; a lost revert reloads onto the restored plan;
+  a navigation during a revert goes at once; typed text survives a pause;
+  the token is gone after Back from a full navigation.
+- **The database and the routes**: under a held write lock, AI reads answer
+  at once (were 401 after 5 s) and writes are 503 (were 404/401); a tag save
+  under a concurrent writer lost 34 of 2 629 before and none of 2 125 after;
+  a sweep of 21 paths × 8 methods × 6 credentials has no redirect or 405
+  left; the rollback scenario's history heals.
+- **The plan document**: a fuzz of control characters keeps `outline.md` one
+  line per node; 16 400 nodes of `node_size` against `measure()` with no
+  difference; the outline is byte-identical for the seed and demo plans.
+- **What the fixes broke**: 42 requests answered byte-identically before
+  and after, apart from what this plan decided; the S4–S6 walkthrough steps
+  1–9 pass; the six transactions behave as before.
+
+**Full gate** on `38340de`:
+
+```
+=== cargo fmt --check
+=== cargo clippy
+=== cargo test
+test result: ok. 536 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 8.15s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.26s
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 709 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.09s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 255 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 21.53s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+=== node --check (static JS)
+=== node (the board suites)
+ok   docs/design/sorting-live/src/model.test.js — passed 265/265 checks
+ok   docs/design/sorting-live/src/board.test.js — passed 193/193 checks
+ok   tests/js/blueprint-model.test.js — 486 checks, all passed
+VERIFY OK — fmt, clippy, tests, JS syntax, board suites all clean.
+```
+
+That is 1510 tests (1468 before the fixes). Clippy: 20 `warning:` lines,
+the same 18 distinct warnings. `CLAUDE.md` and `WORKSPACE_TESTS` say 1510.
+
+**Done differently from the plan:**
+
+- **One builder, not a workflow.** The multi-agent build was refused by the
+  permission classifier; the owner chose one builder with independent
+  checker agents.
+- **The follow-up is held on a local branch.** The plan had the follow-up
+  commit removed by a hard reset; that was refused, so the commit is kept on
+  a local-only branch and the hotfix branch was moved back to the fix.
+- **The six transactions' race** cannot be reproduced through the functions
+  deterministically. A test shows SQLite failing the deferred form and both
+  landing with the immediate one, and a source check pins all six; the
+  database checker then reproduced lost tag saves before and none after.
+- **The bare prefix is not the gate's.** The plan said every path "under
+  `/api/blueprints/ai/`"; the bare prefix, outside nginx's limit, is a
+  plain 404 that looks no token up.
+
+**Known limits, left as they are (all low):**
+
+- The layout merge can place a new node just past its own ±100 000 u bound,
+  so the next AI write places it again. It needs a layout far beyond what the
+  editor draws.
+- The log guard reads words: a token copied into another variable first, or
+  formatted by `panic!`, gets past it in the mint (the extractor's own sweep
+  allows fixed sentences only).
+- Under an EXCLUSIVE lock (a `VACUUM`) the session lookup reads as "no
+  session", so the editor briefly says signed out; it keeps retrying and
+  nothing is lost. Older than this work.
+- A plan stored before the hotfix that uses the reserved key still reaches
+  the canvas as raw text, and its next save is refused.
+- `master`'s S1–S3 editor has the same slow check of long labels, reachable
+  only by the owner's own save there; merging part 2 brings the fix.
+- `deploy/nginx.conf` has not been through `nginx -t`.

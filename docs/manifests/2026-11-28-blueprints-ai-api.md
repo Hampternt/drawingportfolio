@@ -1,7 +1,7 @@
 # Blueprints part 2 — S4–S6: AI read, AI write and revisions
 
-**Status:** building, paused 2026-11-28. S4, S5 and S6 are committed and pass their slice checks; the review, the browser smoke load and the full gate are not done (see Progress). Tracking issues: #31 (part 2), with #32 (S4), #33 (S5) and #34 (S6); epic #29.
-Branch: `kepler/29-feat/blueprint-planner` (the Kepler task worktree's branch, standing in for `feat/blueprints-ai-api`). `dev` has not been recreated yet (see Guidelines).
+**Status:** built 2026-11-29, with the review's fixes (see Built); waiting for the owner's test. Tracking issues: #31 (part 2), with #32 (S4), #33 (S5) and #34 (S6); epic #29.
+Branch: `kepler/29-feat/blueprint-planner-2` (the Kepler task worktree's branch, standing in for `feat/blueprints-ai-api`; it carries every commit of `kepler/29-feat/blueprint-planner` up to `c6cb152`, then the review's fixes). `dev` has not been recreated yet (see Guidelines).
 
 ## Goal
 
@@ -282,118 +282,97 @@ One round at the end, unless the owner asks for a midpoint after S4.
 
 All test data is made up and lives in the local dev DB only.
 
-## Progress (paused 2026-11-28)
+## Built
 
-A working note for whoever resumes. It is folded into Built at handover and
-then deleted.
+*Written 2026-11-29, at handover.*
 
-**Committed** on `kepler/29-feat/blueprint-planner`, nine commits from
-`7ef8593` to `18105c5`, nothing pushed:
+**What changed.** Branch `kepler/29-feat/blueprint-planner-2` (cut from
+`kepler/29-feat/blueprint-planner` at `c6cb152`). Nothing is pushed.
 
-- **S4, AI read** (`7ef8593`, `effef09`): migration 026 `blueprint_tokens`,
-  `src/blueprint_token.rs` (mint and hash), the `BlueprintToken` extractor,
-  the token panel at `/blueprints/tokens`, and the four GET routes under
+- **S4, AI read** (`7ef8593`, `effef09`): migration 026 `blueprint_tokens`;
+  `src/blueprint_token.rs` (mint and hash); the `BlueprintToken` extractor;
+  the token panel at `/blueprints/tokens`; the AI routes under
   `/api/blueprints/ai/` in `src/routes/blueprint_ai.rs`.
-- **S5, AI write** (`b97422e`, `1bdefd3`, `464bd5a`, `d1459e0`): the AI's
-  PUT, `merge_layout` in `src/blueprint_doc.rs`, `GET …/{plan}/rev`, the
-  tab's poll (`mayPoll` and `pollVerdict` in `static/blueprint-model.js`),
-  the nginx `limit_req` zone (60r/m, burst 20, answering 429), and the
-  snippet at `docs/design/blueprint-planner/claude-md-snippet.md`.
+- **S5, AI write** (`b97422e`, `1bdefd3`, `464bd5a`, `d1459e0`): the AI's PUT,
+  `merge_layout`, `GET …/{plan}/rev`, the tab's poll (`mayPoll`,
+  `pollVerdict`), the nginx `limit_req` zone (60r/m, burst 20, 429), and the
+  snippet `docs/design/blueprint-planner/claude-md-snippet.md`.
 - **S6, revisions** (`c4e8142`, `0136d08`, `18105c5`): migration 027
-  `blueprint_revisions` with its backfill, the save and its revision in one
-  transaction, the History tab, and revert at
-  `POST /api/blueprints/{project}/{plan}/revert/{rev}`.
+  `blueprint_revisions` and its backfill, the save and its revision in one
+  transaction, the History tab, revert.
+- `c6cb152`: the token list no longer widens the page on a phone (found by
+  the smoke load).
 
-**Checked so far.** Each slice was built by one agent and then checked by a
-second, independent one that ran the slice gates, booted the server and
-exercised the routes with `curl`. All three passed; the two fix commits
-(`d1459e0`, `18105c5`) answer what those checks found. The second check of
-S6, after its fix, was stopped part-way when the work was paused. On
-`18105c5`, run by the main session:
+**The review this plan requires** ran on 2026-11-29: nine reviewers, each
+finding attacked by skeptics. It confirmed 27 findings (1 high, 8 medium, 18
+low) and refuted one. One predated this branch and was live on `master`; it
+ships first, as its own hotfix. The fixes have their own plan,
+`docs/manifests/2026-11-29-blueprints-review-fixes.md`, whose Built lists
+every finding, its fix and its independent check. The findings themselves
+are kept outside the repo (the repo is public, and they hold working
+reproductions).
 
-```
-CHECK OK — compiles, JS syntax clean. (Logic touched? Run targeted tests too.)
-SQLX_OFFLINE=true cargo test -p drawingportfolio
-test result: ok. 496 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.98s
-test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
-node tests/js/blueprint-model.test.js
-460 checks, all passed
-```
+**Smoke load** (headless Chrome, seeded dev DB): the token panel (shown once,
+Copy, gone after Back and Reload), an AI write, the open tab's banner (14 s,
+naming the token), new nodes in their own column, History and both reverts,
+and the signed-out 404s. Re-run on the fixed branch by the independent
+checkers (see the fixes plan).
 
-That is the quick gate and the root package's tests.
+**Full gate**, `./scripts/verify.sh` on `38340de`, after every fix (the
+whole output is quoted in the fixes plan's Built): `VERIFY OK`, 1510 tests,
+the board's 458 checks and the model's 486, and clippy's 20 `warning:`
+lines, the same 18 distinct warnings as before. `CLAUDE.md` and `/docs`'
+`WORKSPACE_TESTS` say 1510.
 
-**The full gate ran on 2026-11-29**, on `c6cb152` plus docs
-(`kepler/29-feat/blueprint-planner-2`), before any review fix:
+**Done differently from the plan** (for the owner to confirm):
 
-```
-=== cargo fmt --check
-=== cargo clippy
-=== cargo test
-test result: ok. 496 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.32s
-test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
-test result: ok. 709 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.03s
-test result: ok. 255 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 20.83s
-ok   docs/design/sorting-live/src/model.test.js — passed 265/265 checks
-ok   docs/design/sorting-live/src/board.test.js — passed 193/193 checks
-ok   tests/js/blueprint-model.test.js — 460 checks, all passed
-VERIFY OK — fmt, clippy, tests, JS syntax, board suites all clean.
-```
-
-That is 1468 tests. Clippy was not measured from a clean build, so the
-18-warning baseline is unconfirmed. The gate runs again after the review's
-fixes, and that run is the one Built quotes.
-
-**Left to do, in order:**
-
-1. The review this plan requires (Guidelines, "Review before the full
-   gate"): **done 2026-11-29**, 27 findings confirmed. Their fixes have their
-   own plan, `docs/manifests/2026-11-29-blueprints-review-fixes.md`.
-2. The smoke load in a real browser: **done 2026-11-29** in headless
-   Chrome. It passed, and found one layout bug (the token list widened the
-   page on a phone), fixed in `c6cb152`.
-3. The repo ritual: the test count in `CLAUDE.md` and `WORKSPACE_TESTS` in
-   `/docs` say 1468 as of 2026-11-29 and are measured again after the
-   fixes. Still open: `/docs`' wording where it describes Blueprints.
-4. `./scripts/verify.sh` again after the fixes, then Built, with the exact
-   `curl` lines.
-5. The owner's test, then the merge: recreate `dev` from `origin/master`
-   first. `deploy/nginx.conf` is copied to the server by hand at release, and
-   has not been through `nginx -t` (there is no nginx on the dev machine).
-
-**Done differently from the plan, for the owner to confirm:**
-
-- The mint form defaults to **read** scope. The Tokens board has write
+- The mint form defaults to **read** scope; the Tokens board has write
   checked.
 - The token panel sits beside the rail, like the other owner pages, not
   full-width as on the board.
 - On the AI's PUT a plan the token does not reach is a `404` before a read
   token's `403`, and a body whose merged text passes 1 MB is a `413`.
-- A run of browser saves keeps only its **latest** state. The earlier revs
-  of the run are not in the history, and a new plan's empty rev-1 row is
-  moved forward by the first save within 10 minutes.
-- Revisions written by SQL (the backfill, the seed) hold no counts; the
-  History tab counts them on read.
-- The banner has three wordings (a refused save, unsent edits when the poll
-  found a newer rev, nothing lost), where the board draws one.
+- A run of browser saves keeps only its **latest** state; a new plan's empty
+  rev-1 row is moved forward by the first save within 10 minutes.
+- Revisions written by SQL (the backfill, the seed) hold no counts; History
+  counts them on read.
+- The banner has four wordings (a refused save; unsent edits when the poll
+  found a newer rev; nothing lost; a revert whose outcome is unknown) where
+  the board draws one.
 - The snippet names the env var `BLUEPRINTS_TOKEN` and the host
   `https://portfolio.dblo.net`.
+- From the review fixes: a busy database is a `503` (the plan said nothing of
+  it), the bare `/api/blueprints/ai` is a plain 404, and the write's problem
+  lines show at most 120 characters of a type label.
 
-**Noted by the checks and not acted on:**
+**Noted and not acted on:**
 
 - Each AI write puts its new nodes in a new column right of everything, so
   repeated one-node writes move the canvas rightwards.
-- The early `412` in `put_plan_json` (the stored rev is not the `If-Match`
-  rev) is reached by no test.
-- A database error on the token lookup answers `401`, like a revoked token.
-- The History tab's message line is not cleared when the list refreshes, and
-  a signed-out revert gets the generic failure message.
-- `CLAUDE.md` says `BlueprintToken` differs from "the four above"; five
-  extractors are listed above it.
+- `deploy/nginx.conf` has not been through `nginx -t` (no nginx on the dev
+  machine). It is copied to the server by hand at release, through the
+  `deploying` skill.
 
-**The dev setup in this worktree** (not committed): `.env` binds
-`127.0.0.1:3129`, and `portfolio.db` is migrated through 027 and seeded. It
-also holds tokens and revisions left by the checks, all made up.
+**`curl` lines for Test it yourself.** With the server on `$P`, the read
+token in `$READ` and the write token in `$WRITE`:
 
-## Built
+```sh
+B=http://localhost:$P/api/blueprints/ai
+# 2. the project's outline
+curl -s -H "Authorization: Bearer $READ" $B/drawingportfolio/outline.md
+# 3. a plan's JSON, headers included (ETag is the rev)
+curl -si -H "Authorization: Bearer $READ" $B/drawingportfolio/request-flow.json
+# 4. refused: no header, nonsense, a cookie alone, out of the token's reach
+curl -si $B/drawingportfolio/outline.md | head -1
+curl -si -H "Authorization: Bearer bp_nonsense" $B/drawingportfolio/outline.md | head -1
+curl -si -b "session=<your session cookie>" $B/drawingportfolio/outline.md | head -1
+curl -si -H "Authorization: Bearer $WRITE" $B/drawingportfolio/request-flow.json | head -1
+# 5. the write: get the rev, PUT two wired machines, then the same PUT again
+REV=$(curl -sI -H "Authorization: Bearer $WRITE" $B/drawingportfolio/scratch.json | tr -d '\r"' | awk -F': ' 'tolower($1)=="etag"{print $2}')
+DOC='{"v":1,"root":"main","graphs":{"main":{"nodes":{"fetch":{"kind":"machine","out":{"rows":"Vec<Row>"}},"render":{"kind":"machine","in":{"rows":"Vec<Row>"}}},"wires":[["fetch.rows","render.rows"]]}}}'
+curl -s -X PUT -H "Authorization: Bearer $WRITE" -H "If-Match: \"$REV\"" -H 'Content-Type: application/json' -d "$DOC" $B/drawingportfolio/scratch.json
+curl -si -X PUT -H "Authorization: Bearer $WRITE" -H "If-Match: \"$REV\"" -H 'Content-Type: application/json' -d "$DOC" $B/drawingportfolio/scratch.json | head -1
+curl -si -X PUT -H "Authorization: Bearer $READ" -H "If-Match: \"$REV\"" -H 'Content-Type: application/json' -d "$DOC" $B/drawingportfolio/scratch.json | head -1
+```
 
-*Written once, at handover.*
+(`test-write` is scoped to `scratch` only, so step 4's last line is its 404.)
