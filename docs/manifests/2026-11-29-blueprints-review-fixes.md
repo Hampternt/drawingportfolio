@@ -330,6 +330,10 @@ cause with a test that fails without the fix.
   busy database cannot fill the pool with them.
 - `fa3425f`: a revert that lands after the page has gone releases the
   requests waiting on it.
+- The last check of `288c42e` passed (the 170 KB case draws in 1.35 s, was
+  69 s; colours, tags and the inspector unchanged against the old model on
+  3 000 random plans). It found a long label overflowing the "wired to"
+  chooser, cut there too in the commit that records this.
 
 **Checks** (all four passed on their last run; each new problem above was
 rechecked after its fix):
@@ -405,4 +409,9 @@ the same 18 distinct warnings. `CLAUDE.md` and `WORKSPACE_TESTS` say 1510.
   the canvas as raw text, and its next save is refused.
 - `master`'s S1–S3 editor has the same slow check of long labels, reachable
   only by the owner's own save there; merging part 2 brings the fix.
+- Thousands of duplicate mismatched wires between the same two ports stall
+  Chrome's first frame (about 2.6 ms a wire: 10 000 take 26 s), from the
+  stacked tags, whatever the labels. Older than this work, and only the
+  owner's tab. The fix is a call for the owner: draw one tag per pair, or
+  refuse duplicate wires in both validators.
 - `deploy/nginx.conf` has not been through `nginx -t`.

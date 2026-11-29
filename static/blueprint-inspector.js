@@ -328,7 +328,9 @@
     function open(f, screen, w) {
       if (!api.editable()) return;
       var n = api.doc().graphs[api.graph()].nodes[f.node];
-      var type = n && n[f.side] ? n[f.side][f.port] : '?';
+      // Shown as the wire's tag shows it: a long label is cut, or it runs
+      // past the chooser's edge. The new port still gets the label whole.
+      var type = M.shownLabel(n && n[f.side] ? n[f.side][f.port] : '?');
       from = { node: f.node, side: f.side, port: f.port };
       world = w;
       labelEl.textContent = 'wired to ' + f.node + '.' + f.port + ' · ' + type;
