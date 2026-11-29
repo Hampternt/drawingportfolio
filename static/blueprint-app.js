@@ -796,6 +796,7 @@
     //   'refused'  its save came back 412
     //   'lost'     the poll found a newer rev while edits were still unsent
     //   'clean'    the poll found a newer rev and nothing here was unsaved
+    //   'unknown'  a revert's answer and the check after it were both lost
     // `by` names who saved it, when the server says (the history, slice S6).
     function pause(current, by, how) {
       paused = true;
@@ -805,11 +806,15 @@
       if (gone) return;
       if (pop) pop.close(true);
       var clean = how === 'clean';
-      setSave(clean ? 'pending' : 'failed', clean ? 'out of date · editing paused' : 'not saved · editing paused');
+      setSave(clean ? 'pending' : 'failed', clean ? 'out of date · editing paused'
+        : how === 'unknown' ? 'not known · editing paused' : 'not saved · editing paused');
       var banner = rootEl.querySelector('#bp-banner');
       if (banner) {
         var detail = rootEl.querySelector('#bp-banner-detail');
-        if (detail && current) {
+        if (detail && how === 'unknown') {
+          detail.textContent = 'This tab could not tell whether its revert was saved, so it has stopped editing. '
+            + 'Reload to see the plan as it stands.';
+        } else if (detail && current) {
           var cost = clean ? 'This tab had nothing unsaved, so nothing is lost. Reload to see the new version.'
             : how === 'lost' ? 'This tab has changes it can no longer save, so it has stopped saving. Reloading discards them.'
               : 'Your last change was refused, so this tab has stopped saving. Reloading discards what it had not saved.';
@@ -953,6 +958,15 @@
           var w = waiters;
           waiters = [];
           w.forEach(function (f) { f(); });
+          // If that navigation does not replace this page (an error answer,
+          // no network), nothing would: reload onto the restored plan then.
+          var after = function () {
+            document.removeEventListener('htmx:afterRequest', after);
+            document.removeEventListener('htmx:sendError', after);
+            if (!gone) location.reload();
+          };
+          document.addEventListener('htmx:afterRequest', after);
+          document.addEventListener('htmx:sendError', after);
           return;
         }
         location.reload();
@@ -982,7 +996,7 @@
         }).catch(function () {
           // Neither answer came: this tab cannot tell what the plan holds.
           ended();
-          pause(null, null, 'lost');
+          pause(null, null, 'unknown');
           historyMsg('Could not tell whether the revert went through. Reload to see the plan as it stands.');
         });
       }
@@ -1150,10 +1164,16 @@
     // Back and Forward answered from htmx's history cache swap the body
     // without a beforeSwap: take down an app whose canvas went with it, then
     // boot whatever page came back.
+    // A save it sent may still be out: the app stays where the navigation
+    // hook above finds it until that save is answered, so going straight
+    // back into the same plan waits for the edit instead of rendering the
+    // plan from before it.
     document.addEventListener('htmx:historyRestore', function () {
-      if (BP.app && !BP.app.attached()) {
-        BP.app.destroy();
-        BP.app = null;
+      var old = BP.app;
+      if (old && !old.attached()) {
+        old.destroy();
+        if (!old.unsaved()) BP.app = null;
+        else old.settle(4000).then(function () { if (BP.app === old) BP.app = null; });
       }
       if (BP.tryBoot) BP.tryBoot();
     });
