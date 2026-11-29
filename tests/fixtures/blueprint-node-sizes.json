@@ -468,6 +468,70 @@
      5
     ]
    }
+  },
+  {
+   "name": "notes split on characters the two languages count differently",
+   "doc": {
+    "v": 1,
+    "root": "main",
+    "graphs": {
+     "main": {
+      "nodes": {
+       "bom": {
+        "kind": "machine",
+        "note": "word000000\ufeffword000001\ufeffword000002\ufeffword000003\ufeffword000004\ufeffword000005\ufeffword000006\ufeffword000007\ufeffword000008\ufeffword000009\ufeffword000010\ufeffword000011\ufeffword000012\ufeffword000013\ufeffword000014\ufeffword000015\ufeffword000016\ufeffword000017\ufeffword000018\ufeffword000019\ufeffword000020\ufeffword000021\ufeffword000022\ufeffword000023\ufeffword000024\ufeffword000025\ufeffword000026\ufeffword000027\ufeffword000028\ufeffword000029"
+       },
+       "nel": {
+        "kind": "machine",
+        "note": "word000000\u0085word000001\u0085word000002\u0085word000003\u0085word000004\u0085word000005\u0085word000006\u0085word000007\u0085word000008\u0085word000009\u0085word000010\u0085word000011\u0085word000012\u0085word000013\u0085word000014\u0085word000015\u0085word000016\u0085word000017\u0085word000018\u0085word000019\u0085word000020\u0085word000021\u0085word000022\u0085word000023\u0085word000024\u0085word000025\u0085word000026\u0085word000027\u0085word000028\u0085word000029"
+       },
+       "nbsp": {
+        "kind": "machine",
+        "note": "word000000\u00a0word000001\u00a0word000002\u00a0word000003\u00a0word000004\u00a0word000005\u00a0word000006\u00a0word000007\u00a0word000008\u00a0word000009\u00a0word000010\u00a0word000011\u00a0word000012\u00a0word000013\u00a0word000014\u00a0word000015\u00a0word000016\u00a0word000017\u00a0word000018\u00a0word000019\u00a0word000020\u00a0word000021\u00a0word000022\u00a0word000023\u00a0word000024\u00a0word000025\u00a0word000026\u00a0word000027\u00a0word000028\u00a0word000029"
+       },
+       "ideographic": {
+        "kind": "machine",
+        "note": "word000000\u3000word000001\u3000word000002\u3000word000003\u3000word000004\u3000word000005\u3000word000006\u3000word000007\u3000word000008\u3000word000009\u3000word000010\u3000word000011\u3000word000012\u3000word000013\u3000word000014\u3000word000015\u3000word000016\u3000word000017\u3000word000018\u3000word000019\u3000word000020\u3000word000021\u3000word000022\u3000word000023\u3000word000024\u3000word000025\u3000word000026\u3000word000027\u3000word000028\u3000word000029"
+       },
+       "separators": {
+        "kind": "machine",
+        "note": "word000000\u2028word000001\u2028word000002\u2028word000003\u2028word000004\u2028word000005\u2028word000006\u2028word000007\u2028word000008\u2028word000009\u2028word000010\u2028word000011\u2028word000012\u2028word000013\u2028word000014\u2028word000015\u2028word000016\u2028word000017\u2028word000018\u2028word000019\u2028word000020\u2028word000021\u2028word000022\u2028word000023\u2028word000024\u2028word000025\u2028word000026\u2028word000027\u2028word000028\u2028word000029 word000000\u2029word000001\u2029word000002\u2029word000003\u2029word000004\u2029word000005\u2029word000006\u2029word000007\u2029word000008\u2029word000009\u2029word000010\u2029word000011\u2029word000012\u2029word000013\u2029word000014\u2029word000015\u2029word000016\u2029word000017\u2029word000018\u2029word000019\u2029word000020\u2029word000021\u2029word000022\u2029word000023\u2029word000024\u2029word000025\u2029word000026\u2029word000027\u2029word000028\u2029word000029"
+       },
+       "leading": {
+        "kind": "machine",
+        "note": "\ufeff\u0085 word000000 word000001 word000002 word000003 word000004 word000005 word000006 word000007 word000008 word000009 word000010 word000011 word000012 word000013 word000014 word000015 word000016 word000017 word000018 word000019 word000020 word000021 word000022 word000023 word000024 word000025 word000026 word000027 word000028 word000029 \ufeff"
+       }
+      },
+      "wires": []
+     }
+    }
+   },
+   "sizes": {
+    "main/bom": [
+     9,
+     35
+    ],
+    "main/nel": [
+     9,
+     6
+    ],
+    "main/nbsp": [
+     9,
+     35
+    ],
+    "main/ideographic": [
+     9,
+     35
+    ],
+    "main/separators": [
+     9,
+     65
+    ],
+    "main/leading": [
+     9,
+     35
+    ]
+   }
   }
  ]
 }

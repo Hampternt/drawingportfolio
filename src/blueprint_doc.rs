@@ -29,6 +29,7 @@
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{value::RawValue, Value};
+use std::collections::HashMap;
 
 pub const STATUSES: [&str; 4] = ["idea", "planned", "building", "done"];
 pub const KINDS: [&str; 2] = ["machine", "blueprint"];
@@ -456,22 +457,63 @@ pub struct OutlineWire {
     pub flag_class: String,
 }
 
-fn opener_of(doc: &Doc, g: &str) -> Option<String> {
-    doc.graphs.iter().find_map(|(pg, graph)| {
-        graph.nodes.iter().find_map(|(name, n)| {
-            (n.kind == "blueprint" && n.graph.as_ref().and_then(Value::as_str) == Some(g))
-                .then(|| format!("{pg}/{name}"))
-        })
-    })
+/// `text` made fit for one line of `outline.md`: each run of line breaks and
+/// other control characters (U+2028 and U+2029 among them) becomes one
+/// space. A note or a type label is free text, and `outline.md` is one line
+/// per node: a break left in would end the node's line and start whatever
+/// the text says next, a heading or another plan's section included. Only
+/// `outline.md` folds; the stored plan, the JSON export and the HTML outline
+/// keep the text as written.
+fn one_line(text: &str) -> String {
+    let breaks = |c: char| c.is_control() || c == '\u{2028}' || c == '\u{2029}';
+    let mut out = String::with_capacity(text.len());
+    let mut in_run = false;
+    for c in text.chars() {
+        if breaks(c) {
+            if !in_run {
+                out.push(' ');
+            }
+            in_run = true;
+        } else {
+            out.push(c);
+            in_run = false;
+        }
+    }
+    out
+}
+
+/// Each graph's opener, "graph/node": the first blueprint node, in document
+/// order, that opens it. One pass, so `outline` asks it in constant time.
+fn openers(doc: &Doc) -> HashMap<&str, String> {
+    let mut by_graph = HashMap::new();
+    for (pg, graph) in &doc.graphs {
+        for (name, n) in &graph.nodes {
+            if n.kind != "blueprint" {
+                continue;
+            }
+            if let Some(g) = n.graph.as_ref().and_then(Value::as_str) {
+                by_graph.entry(g).or_insert_with(|| format!("{pg}/{name}"));
+            }
+        }
+    }
+    by_graph
 }
 
 pub fn outline(doc: &Doc) -> Outline {
     let mut problems = Vec::new();
+    let openers = openers(doc);
     let graphs = graph_order(doc)
         .into_iter()
         .map(|g| {
             let graph = &doc.graphs[g];
             let checks = check_graph(graph);
+            // The wires out of each output, in wire order. Indexed once, so
+            // a node's ports cost their own wires rather than every wire.
+            let mut from_port: HashMap<&str, Vec<&WireCheck>> = HashMap::new();
+            for w in &checks {
+                from_port.entry(w.a.as_str()).or_default().push(w);
+            }
+            let wires_from = |from: &str| from_port.get(from).map_or(&[][..], Vec::as_slice);
             let nodes = graph
                 .nodes
                 .iter()
@@ -481,11 +523,8 @@ pub fn outline(doc: &Doc) -> Outline {
                         .iter()
                         .map(|(k, t)| {
                             let from = format!("{name}.{k}");
-                            let to: Vec<&str> = checks
-                                .iter()
-                                .filter(|w| w.a == from)
-                                .map(|w| w.b.as_str())
-                                .collect();
+                            let to: Vec<&str> =
+                                wires_from(&from).iter().map(|w| w.b.as_str()).collect();
                             if to.is_empty() {
                                 format!("{k}: {t}")
                             } else {
@@ -500,9 +539,8 @@ pub fn outline(doc: &Doc) -> Outline {
                         .iter()
                         .map(|(k, t)| {
                             let from = format!("{name}.{k}");
-                            let to: Vec<String> = checks
+                            let to: Vec<String> = wires_from(&from)
                                 .iter()
-                                .filter(|w| w.a == from)
                                 .map(|w| {
                                     let flag = if w.dangling() {
                                         " (dangling)"
@@ -514,6 +552,7 @@ pub fn outline(doc: &Doc) -> Outline {
                                     format!("{}{flag}", w.b)
                                 })
                                 .collect();
+                            let t = one_line(t);
                             if to.is_empty() {
                                 format!("{k}: {t}")
                             } else {
@@ -522,6 +561,11 @@ pub fn outline(doc: &Doc) -> Outline {
                         })
                         .collect();
                     let ins: Vec<String> = n.ins.iter().map(|(k, t)| format!("{k}: {t}")).collect();
+                    let md_ins: Vec<String> = n
+                        .ins
+                        .iter()
+                        .map(|(k, t)| format!("{k}: {}", one_line(t)))
+                        .collect();
                     let kind = if n.kind == "blueprint" {
                         let sub = n.graph.as_ref().and_then(Value::as_str).unwrap_or("?");
                         format!("blueprint → {sub}")
@@ -532,11 +576,11 @@ pub fn outline(doc: &Doc) -> Outline {
                         "{name} [{kind}, {}] out({}) in({}){}",
                         n.status.as_deref().unwrap_or("—"),
                         md_outs.join("; "),
-                        ins.join(", "),
+                        md_ins.join(", "),
                         n.note
                             .as_deref()
                             .filter(|note| !note.is_empty())
-                            .map(|note| format!(" — {note}"))
+                            .map(|note| format!(" — {}", one_line(note)))
                             .unwrap_or_default()
                     );
                     OutlineNode {
@@ -583,16 +627,22 @@ pub fn outline(doc: &Doc) -> Outline {
                     }
                 })
                 .collect();
+            // `outline.md`'s problem lines: one line each, as the nodes are.
             for w in &checks {
                 let (ft, tt) = (
-                    w.from_type.as_deref().unwrap_or(""),
-                    w.to_type.as_deref().unwrap_or(""),
+                    one_line(w.from_type.as_deref().unwrap_or("")),
+                    one_line(w.to_type.as_deref().unwrap_or("")),
                 );
                 if w.mismatch {
                     problems.push(format!("mismatch: {} ({ft}) → {} ({tt})", w.a, w.b));
                 }
                 if w.dangling() {
-                    problems.push(format!("dangling: {} → {} ({})", w.a, w.b, w.why));
+                    problems.push(format!(
+                        "dangling: {} → {} ({})",
+                        w.a,
+                        w.b,
+                        one_line(&w.why)
+                    ));
                 }
             }
             let (title, md_title, sub) = if g == doc.root {
@@ -602,7 +652,7 @@ pub fn outline(doc: &Doc) -> Outline {
                     "the plan’s top level".to_string(),
                 )
             } else {
-                let opener = opener_of(doc, g);
+                let opener = openers.get(g).cloned();
                 (
                     g.to_string(),
                     format!("{g} (opened by {})", opener.as_deref().unwrap_or("")),
@@ -677,11 +727,18 @@ fn ceil_u(x: f64) -> f64 {
     (x - EPS).ceil()
 }
 
+/// Whether JavaScript's `\s` matches `c`: Unicode's White_Space, as Rust's
+/// `char::is_whitespace` reads it, less U+0085 and plus U+FEFF.
+fn is_js_space(c: char) -> bool {
+    (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}'
+}
+
 /// How many lines `wrapWords(text, max)` makes of a note. Only the count is
 /// needed here: a word longer than a line is cut short there, never wrapped.
+/// The words are split where `wrapWords` splits them, on `\s`.
 fn wrapped_lines(text: &str, max: usize) -> usize {
     let (mut lines, mut cur) = (0, 0);
-    for word in text.split_whitespace() {
+    for word in text.split(is_js_space).filter(|w| !w.is_empty()) {
         let w = js_len(word);
         if cur == 0 {
             cur = w;
@@ -768,6 +825,19 @@ pub fn node_size(name: &str, n: &Node, doc: &Doc) -> (f64, f64) {
 // The browser never places a node when it loads a plan. Doing so would be a
 // save of its own, and the AI's next write would be refused with a 412.
 
+/// How far from the origin, in u, a stored position may be and still be
+/// built on. The editor's drag stays far inside it; a hand-written layout
+/// past it would make the column's arithmetic lose its precision.
+const MAX_POSITION: f64 = 100_000.0;
+
+/// A stored position the merge can build on: two numbers, each within
+/// [`MAX_POSITION`] of the origin. `None` and the node is placed again.
+fn usable_position(text: &str) -> Option<(f64, f64)> {
+    let (x, y): (f64, f64) = serde_json::from_str(text).ok()?;
+    let fits = |v: f64| v.is_finite() && v.abs() <= MAX_POSITION;
+    (fits(x) && fits(y)).then_some((x, y))
+}
+
 /// Space between the existing boxes and the column of new ones, in u.
 const PLACE_GAP_X: f64 = 3.0;
 /// Space between one new box and the next one under it, in u.
@@ -852,13 +922,13 @@ pub fn merge_layout(body: AiBody, stored: &str) -> Merged {
                     .map(|graph| graph.nodes.contains_key(name))
             })
             .unwrap_or(false);
-        // A position that is not two numbers cannot be kept: the node is
-        // placed again below rather than left where nothing can draw it.
-        if alive && serde_json::from_str::<(f64, f64)>(pos.get()).is_ok() {
-            layout.insert(key, pos);
-        } else {
+        if !alive {
             dropped += 1;
+        } else if usable_position(pos.get()).is_some() {
+            layout.insert(key, pos);
         }
+        // A live node whose position cannot be used is placed again below,
+        // rather than left where nothing can draw it.
     }
 
     let mut placed = Vec::new();
@@ -869,7 +939,8 @@ pub fn merge_layout(body: AiBody, stored: &str) -> Merged {
             let Some(pos) = layout.get(&format!("{g}/{name}")) else {
                 continue;
             };
-            let (x, y): (f64, f64) = serde_json::from_str(pos.get()).unwrap_or((0.0, 0.0));
+            // Only usable positions were kept above.
+            let (x, y) = usable_position(pos.get()).unwrap_or((0.0, 0.0));
             let edge = x + node_size(name, node, &doc).0;
             right = Some(right.map_or(edge, |r: f64| r.max(edge)));
             top_y = Some(top_y.map_or(y, |t: f64| t.min(y)));
@@ -1236,6 +1307,24 @@ mod tests {
         assert!(checked >= 20, "only {checked} nodes checked");
     }
 
+    /// The characters JavaScript's `\s` matches, every one of them: the same
+    /// list `tests/js/blueprint-model.test.js` checks against `/\s/`.
+    #[test]
+    fn test_is_js_space_is_javascripts_whitespace() {
+        let mut want: Vec<u32> = vec![
+            0x9, 0xa, 0xb, 0xc, 0xd, 0x20, 0xa0, 0x1680, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000,
+            0xfeff,
+        ];
+        want.extend(0x2000..=0x200a);
+        want.sort();
+        let got: Vec<u32> = (0..=0x10ffff)
+            .filter_map(char::from_u32)
+            .filter(|&c| is_js_space(c))
+            .map(u32::from)
+            .collect();
+        assert_eq!(got, want);
+    }
+
     // ── An AI's write ───────────────────────────────────────────────────────
 
     /// A stored plan: three boxes with positions, one wire.
@@ -1446,5 +1535,46 @@ mod tests {
             assert!(errs[0].starts_with("not valid JSON"), "{errs:?}");
         }
         assert!(parse(EMPTY_PLAN).is_ok());
+    }
+
+    #[test]
+    fn test_one_line_folds_each_run_of_breaks_and_controls_to_a_space() {
+        assert_eq!(one_line("plain text"), "plain text");
+        assert_eq!(one_line("a\nb"), "a b");
+        assert_eq!(one_line("a\r\n\r\nb"), "a b");
+        assert_eq!(
+            one_line("a\u{2028}b\u{2029}c\u{85}d\u{0}e\tf"),
+            "a b c d e f"
+        );
+        assert_eq!(one_line("\nlead and trail\n"), " lead and trail ");
+        // Not a control character: kept.
+        assert_eq!(one_line("a\u{a0}b · c ≠ d"), "a\u{a0}b · c ≠ d");
+    }
+
+    /// A stored position past ±100 000 u is no position at all: its node is
+    /// placed again, and the column is built from the positions that are
+    /// left, so it neither collapses onto one point nor lands left of a box.
+    #[test]
+    fn test_a_position_out_of_range_is_placed_again() {
+        let stored = r#"{"v":1,"root":"main","graphs":{"main":{"nodes":{"far":{"kind":"machine"},"edge":{"kind":"machine"},"near":{"kind":"machine"}},"wires":[]}},"layout":{"main/far":[1e300,-1e300],"main/edge":[100000,-100000],"main/near":[4,4]}}"#;
+        let body = r#"{"v":1,"root":"main","graphs":{"main":{"nodes":{"far":{"kind":"machine"},"edge":{"kind":"machine"},"near":{"kind":"machine"},"b":{"kind":"machine"},"c":{"kind":"machine"}},"wires":[]}}}"#;
+        let (m, v) = merged(body, stored);
+        assert_eq!(m.dropped, 0, "every node is still in the plan");
+        assert_eq!(m.placed, ["main/far", "main/b", "main/c"]);
+        assert_eq!(
+            v["layout"]["main/edge"],
+            serde_json::json!([100000, -100000])
+        );
+        assert_eq!(v["layout"]["main/near"], serde_json::json!([4, 4]));
+        let all = boxes(&m.text);
+        for (i, a) in all.iter().enumerate() {
+            for b in &all[i + 1..] {
+                assert!(!overlap(a, b), "{} overlaps {}", a.0, b.0);
+            }
+        }
+        // Just past the bound is out too.
+        let stored = stored.replace("1e300,-1e300", "100000.5,0");
+        let (m, _) = merged(body, &stored);
+        assert_eq!(m.placed, ["main/far", "main/b", "main/c"]);
     }
 }

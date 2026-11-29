@@ -454,6 +454,15 @@ function canvasMeasure(name, n, doc) {
     eq(Object.keys(c.sizes).sort(), seen.sort(), c.name + ': a size for every node and no other');
   });
   ok(n >= 20, 'the shared size fixture covered ' + n + ' nodes');
+
+  // wrapWords splits on \s. The server's node_size splits on the same set,
+  // listed in src/blueprint_doc.rs's test_is_js_space_is_javascripts_whitespace.
+  const want = [0x9, 0xa, 0xb, 0xc, 0xd, 0x20, 0xa0, 0x1680, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000, 0xfeff];
+  for (let c = 0x2000; c <= 0x200a; c++) want.push(c);
+  want.sort((a, b) => a - b);
+  const got = [];
+  for (let c = 0; c <= 0x10ffff; c++) if (/\s/u.test(String.fromCodePoint(c))) got.push(c);
+  eq(got, want, '\\s is the set node_size splits a note on');
 }
 
 console.log((fails ? fails + ' FAILED, ' : '') + checks + ' checks' + (fails ? '' : ', all passed'));
