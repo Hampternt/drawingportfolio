@@ -383,6 +383,28 @@ the same 18 distinct warnings. With `master` merged back in (the follow-up's
 six tests) the branch has 1516, which `CLAUDE.md` and `WORKSPACE_TESTS` say;
 the gate run on that merge is below.
 
+**Full gate** on the merge of `master` (`cd1c23b`; 20 clippy `warning:`
+lines):
+
+```
+=== cargo fmt --check
+=== cargo clippy
+=== cargo test
+test result: ok. 542 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.91s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.25s
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 709 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.99s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 255 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 19.61s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+=== node --check (static JS)
+=== node (the board suites)
+ok   docs/design/sorting-live/src/model.test.js — passed 265/265 checks
+ok   docs/design/sorting-live/src/board.test.js — passed 193/193 checks
+ok   tests/js/blueprint-model.test.js — 486 checks, all passed
+VERIFY OK — fmt, clippy, tests, JS syntax, board suites all clean.
+```
+
 **Done differently from the plan:**
 
 - **One builder, not a workflow.** The multi-agent build was refused by the
