@@ -135,7 +135,7 @@
       var tag = null;
       if (w.mismatch || w.dangling) {
         tag = el('span', 'bp-tag ' + (w.mismatch ? 'bp-tag--mismatch' : 'bp-tag--dangling' + (w.fromOk ? '' : ' bp-tag--left')));
-        tag.textContent = w.mismatch ? w.ft + ' ≠ ' + w.tt : M.danglingTag(w).text;
+        tag.textContent = w.mismatch ? M.shownLabel(w.ft) + ' ≠ ' + M.shownLabel(w.tt) : M.danglingTag(w).text;
       }
       return { w: w, g: gEl, hit: hit, line: line, tag: tag };
     }

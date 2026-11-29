@@ -27,12 +27,17 @@ from this file on 2026-08-12; `git log docs/WORKTREES.md` recovers them.
 
 ## Streams
 
-- **Blueprints** (`kepler/feat/blueprints-editor`, cut from
-  `kepler/feat/blueprint-planning-tool`, the S0 spike; Kepler worktree
-  `~/kepler/drawingportfolio-master-bd71b17d`; merges → `master` after the
-  owner's test): slices S1–S3 of the planner at `/blueprints`. `origin/master`
-  was merged in first, so the branch carries S0 to `master` too. Plan:
-  `docs/manifests/2026-11-10-blueprints-editor.md`; tracking issue #29.
+- **Blueprints part 2** (`kepler/29-feat/blueprint-planner-2`, the Kepler
+  task worktree's branch, standing in for the planned `feat/blueprints-ai-api`)
+  — S4–S6 **LANDED** 2026-11-29 (`dev → master`, after the owner's go): the AI
+  read and write API behind minted tokens, and revisions. Plans:
+  `docs/manifests/2026-11-28-blueprints-ai-api.md` and
+  `docs/manifests/2026-11-29-blueprints-review-fixes.md`; tracking issue #31.
+  `dev` was recreated from `origin/master` for this release (it had been
+  deleted by hand after #37); keep it.
+- **Blueprints part 1** (`kepler/feat/blueprints-editor`) — S0–S3 **LANDED**
+  via #37 (`dev → master`, 2026-11-21). Plan:
+  `docs/manifests/2026-11-10-blueprints-editor.md`; epic #29.
 - **`feat/portfolio-review`** (worktree
   `~/projects/drawingportfolio.worktrees/portfolio-review`; merges → `master`):
   the live continuation of `feat/hub-admin-cv-docs`, working from the review

@@ -1,0 +1,38 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT r.author as \"author!\", r.token_id, r.token_label, r.reverted_rev\n           FROM blueprint_revisions r\n           JOIN blueprint_plans pl ON pl.id = r.plan_id\n           JOIN blueprint_projects p ON p.id = pl.project_id\n           WHERE r.plan_id = ? AND pl.project_id = ? AND p.user_id = ?\n           ORDER BY r.rev DESC\n           LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "name": "author!",
+        "ordinal": 0,
+        "type_info": "Text"
+      },
+      {
+        "name": "token_id",
+        "ordinal": 1,
+        "type_info": "Integer"
+      },
+      {
+        "name": "token_label",
+        "ordinal": 2,
+        "type_info": "Text"
+      },
+      {
+        "name": "reverted_rev",
+        "ordinal": 3,
+        "type_info": "Integer"
+      }
+    ],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": [
+      false,
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "dad78e6bc6b62167ef8840704f147a4a8f412c4a0a78854babcb0fd8dcf27b11"
+}

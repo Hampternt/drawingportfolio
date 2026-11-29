@@ -31,6 +31,13 @@ Deploy config is in `deploy/`:
 > file now. If a future diff shows the live config holding a directive the repo
 > lacks, assume the repo is wrong until proven otherwise.
 >
+> The same rule caught it again on 2026-11-29: the live file carried three
+> `/carsync/` locations (another project's relay, Car Coordinator, whose zones
+> and `$carsync_connection` map live in its own `/etc/nginx/conf.d/carsync.conf`)
+> that no repo version had. Copying the repo file would have taken that relay
+> down. They are in `deploy/nginx.conf` now; another project's hand-added block
+> is a reason to patch the live file with only your own hunks, not to copy.
+>
 > Apply with a backup and an automatic restore, never a bare `cp`:
 > `cp …/portfolio …/portfolio.bak-<date> && cp /tmp/new …/portfolio && { nginx -t && systemctl reload nginx; } || cp …/portfolio.bak-<date> …/portfolio`
 

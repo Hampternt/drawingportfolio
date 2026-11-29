@@ -1,0 +1,20 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO blueprint_tokens (user_id, label, prefix, token_hash, scope, plan_id)\n           SELECT ?, ?, ?, ?, ?, ?\n           WHERE ? IS NULL OR EXISTS (\n               SELECT 1 FROM blueprint_plans pl\n               JOIN blueprint_projects p ON p.id = pl.project_id\n               WHERE pl.id = ? AND p.user_id = ?)\n           RETURNING id as \"id!\"",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer"
+      }
+    ],
+    "parameters": {
+      "Right": 9
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "cfd78362bf4a95221dcc36106bf5ee42b2543fe8636c68714d2c290b0a90f88b"
+}

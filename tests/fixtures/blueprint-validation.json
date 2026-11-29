@@ -1,5 +1,5 @@
 {
- "about": "Shared by tests/js/blueprint-model.test.js and src/blueprint_doc.rs: both validators must accept and refuse exactly these, and count the accepted ones the same. \"doc\": \"demo\" means docs/design/blueprint-planner/demo-plan.json.",
+ "about": "Shared by tests/js/blueprint-model.test.js and src/blueprint_doc.rs: both validators must accept and refuse exactly these, and count the accepted ones the same. \"doc\": \"demo\" means docs/design/blueprint-planner/demo-plan.json. \"text\" in place of \"doc\" is the document as JSON text, read by each side's own parser: for a document a JSON library might read differently from the browser.",
  "cases": [
   {
    "name": "the demo plan",
@@ -1147,6 +1147,26 @@
     },
     "layout": []
    }
+  },
+  {
+   "name": "the key serde_json reserves, as the value of v",
+   "ok": false,
+   "text": "{\"v\":{\"$serde_json::private::RawValue\":\"1\"},\"root\":\"main\",\"graphs\":{\"main\":{\"nodes\":{},\"wires\":[]}}}"
+  },
+  {
+   "name": "the key serde_json reserves, as a port name",
+   "ok": false,
+   "text": "{\"v\":1,\"root\":\"main\",\"graphs\":{\"main\":{\"nodes\":{\"a\":{\"kind\":\"machine\",\"in\":{\"$serde_json::private::RawValue\":\"{}\"}}},\"wires\":[]}}}"
+  },
+  {
+   "name": "the key serde_json reserves, as a blueprint's graph",
+   "ok": false,
+   "text": "{\"v\":1,\"root\":\"main\",\"graphs\":{\"main\":{\"nodes\":{\"s\":{\"kind\":\"blueprint\",\"graph\":{\"$serde_json::private::RawValue\":\"\\\"main\\\"\"}}},\"wires\":[]}}}"
+  },
+  {
+   "name": "the key serde_json reserves, in a field nobody reads",
+   "ok": false,
+   "text": "{\"v\":1,\"root\":\"main\",\"graphs\":{\"main\":{\"nodes\":{},\"wires\":[]}},\"x\":{\"$serde_json::private::RawValue\":\"1\"}}"
   }
  ]
 }

@@ -94,7 +94,35 @@
 
   // 30..329: the rose band either side of 0 is kept for mismatches.
   function hueOf(t) { return 30 + (fnv1a(typeKey(t)) % 300); }
-  function portColor(t) { return 'hsl(' + hueOf(t) + ' 70% 70%)'; }
+
+  // The view asks for a port's colour once per wire, and a label may be long
+  // and on many wires: each label is folded once. The cache only grows with
+  // the labels the plans on this page hold, and starts over past a bound.
+  var colorCache = new Map();
+  function portColor(t) {
+    var s = String(t);
+    var c = colorCache.get(s);
+    if (c === undefined) {
+      if (colorCache.size > 5000) colorCache.clear();
+      c = 'hsl(' + hueOf(s) + ' 70% 70%)';
+      colorCache.set(s, c);
+    }
+    return c;
+  }
+
+  // How many characters of a type label a wire's mismatch tag shows, as the
+  // server's problem lines do (SHOWN_LABEL_CHARS in src/blueprint_doc.rs):
+  // the tag repeats the label once per wire. Counted in code points, as Rust
+  // counts chars; never more of the label is walked than is shown.
+  var SHOWN_LABEL_CHARS = 120;
+  function shownLabel(t) {
+    var s = String(t), i = 0, n = 0;
+    while (i < s.length && n < SHOWN_LABEL_CHARS) {
+      i += s.codePointAt(i) > 0xffff ? 2 : 1;
+      n++;
+    }
+    return i < s.length ? s.slice(0, i) + '…' : s;
+  }
 
   // ── Node size ──────────────────────────────────────────────────────────────
   function ceilU(x) { return Math.ceil(x - EPS); }
@@ -237,8 +265,27 @@
 
   // One entry per wire: what it joins and what is wrong with it. A dangling
   // wire stays in the file and is counted, never dropped.
+  // Folded types as numbers, for one check: each distinct label is folded
+  // once, so a long label on many wires costs its length once, not per wire,
+  // and two ports match when their numbers do (TypeIds in blueprint_doc.rs).
+  function typeIds() {
+    var byLabel = new Map(), byKey = new Map();
+    return function (t) {
+      var s = String(t);
+      var id = byLabel.get(s);
+      if (id === undefined) {
+        var k = typeKey(s);
+        id = byKey.get(k);
+        if (id === undefined) { id = byKey.size; byKey.set(k, id); }
+        byLabel.set(s, id);
+      }
+      return id;
+    };
+  }
+
   function checkGraph(doc, g) {
     var graph = doc.graphs[g] || { nodes: {}, wires: [] };
+    var typeId = typeIds();
     return (graph.wires || []).map(function (wire, idx) {
       var a = wire[0], b = wire[1];
       var A = split(a), B = split(b);
@@ -253,7 +300,7 @@
       var dangling = !!why;
       return {
         idx: idx, a: a, b: b, an: A[0], ap: A[1], bn: B[0], bp: B[1], ft: ft, tt: tt, why: why,
-        dangling: dangling, mismatch: !dangling && typeKey(ft) !== typeKey(tt),
+        dangling: dangling, mismatch: !dangling && typeId(ft) !== typeId(tt),
         fromOk: ft !== undefined, toOk: tt !== undefined,
       };
     });
@@ -294,9 +341,30 @@
   // the tests pin both to the same fixtures.
   function isObj(x) { return !!x && typeof x === 'object' && !Array.isArray(x); }
 
+  // The object key serde_json reserves for its own use. The server refuses a
+  // plan that uses it anywhere (src/safe_json.rs), so the editor does too:
+  // otherwise it would save plans the server throws away.
+  var JSON_RESERVED = '$serde_json::private::RawValue';
+
+  // Whether JSON_RESERVED is a key anywhere in `v`. A loop over a stack of
+  // its own, not recursion, so no plan is deep enough to overflow it.
+  function usesReservedKey(v) {
+    var stack = [v];
+    while (stack.length) {
+      var x = stack.pop();
+      if (Array.isArray(x)) { for (var i = 0; i < x.length; i++) stack.push(x[i]); }
+      else if (x !== null && typeof x === 'object') {
+        if (Object.prototype.hasOwnProperty.call(x, JSON_RESERVED)) return true;
+        for (var k in x) if (Object.prototype.hasOwnProperty.call(x, k)) stack.push(x[k]);
+      }
+    }
+    return false;
+  }
+
   function validate(doc) {
     var errs = [];
     if (!isObj(doc)) return ['the plan is not a JSON object'];
+    if (usesReservedKey(doc)) return ['the plan uses a key the JSON library reserves for itself'];
     if (doc.v !== 1) errs.push('"v" must be 1');
     if (!isObj(doc.graphs)) return errs.concat(['"graphs" must be an object']);
     if (typeof doc.root !== 'string' || !Object.prototype.hasOwnProperty.call(doc.graphs, doc.root)) {
@@ -617,6 +685,34 @@
     return '';
   }
 
+  // ── "Did this plan change elsewhere?" ──────────────────────────────────────
+  // The open tab asks the server for the plan's rev now and then (the poll in
+  // blueprint-app.js), which is how it notices an AI's write. The two rules
+  // that keep the poll from tripping over the tab's own save live here, pure,
+  // so they can be tested without a browser.
+  //
+  // `s` is the tab's state: { visible, gone, paused, inFlight, polling, dirty,
+  // rev }.
+
+  // Whether to ask now. Never while the tab's own save is in the air: that
+  // save is about to move the rev itself, and its answer already says whether
+  // someone else got there first.
+  function mayPoll(s) {
+    return !!s.visible && !!s.attached && !s.gone && !s.paused && !s.inFlight && !s.polling;
+  }
+
+  // What an answer means, given the rev the tab had when it asked:
+  //   ''       nothing to say
+  //   'clean'  a newer rev, and this tab had nothing unsaved: nothing is lost
+  //   'lost'   a newer rev, and this tab holds edits it can no longer save
+  // A save that left or landed while the question was in the air makes the
+  // answer worthless: the "newer" rev may be this tab's own.
+  function pollVerdict(s, askedAt, answer) {
+    if (!s.attached || s.gone || s.paused || s.inFlight || s.rev !== askedAt) return '';
+    if (typeof answer !== 'number' || !(answer > s.rev)) return '';
+    return s.dirty ? 'lost' : 'clean';
+  }
+
   // ── A load test ────────────────────────────────────────────────────────────
   // A deterministic plan of `count` machines and `wireCount` wires on a grid,
   // for the spike's "drags smoothly" check. Every machine has two outputs and
@@ -664,6 +760,7 @@
     removePort: removePort, setStatus: setStatus, setNote: setNote,
     split: split, layoutKey: layoutKey, uniqueName: uniqueName,
     typeKey: typeKey, fnv1a: fnv1a, hueOf: hueOf, portColor: portColor,
+    shownLabel: shownLabel, SHOWN_LABEL_CHARS: SHOWN_LABEL_CHARS,
     wrapWords: wrapWords, measure: measure, portAt: portAt, geometry: geometry, portXY: portXY, bounds: bounds,
     STUB: STUB, danglingTag: danglingTag,
     wireCurve: wireCurve, pathD: pathD, curveMid: curveMid, checkGraph: checkGraph, summarize: summarize,
@@ -671,7 +768,7 @@
     nearestPort: nearestPort, nodesInRect: nodesInRect,
     readingOrder: readingOrder, nearestInDirection: nearestInDirection, portList: portList,
     clone: clone, moveNodes: moveNodes, addNode: addNode, addWiredNode: addWiredNode, removeNodes: removeNodes, removeWire: removeWire,
-    connect: connect, stressDoc: stressDoc,
+    connect: connect, stressDoc: stressDoc, mayPoll: mayPoll, pollVerdict: pollVerdict,
   };
 
   if (typeof module !== 'undefined' && module.exports) module.exports = api;

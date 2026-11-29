@@ -1,0 +1,20 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT p.name as \"name!\"\n           FROM blueprint_projects p\n           WHERE p.user_id = ?\n             AND (? IS NULL OR p.id IN (SELECT pl.project_id FROM blueprint_plans pl WHERE pl.id = ?))\n           ORDER BY p.name",
+  "describe": {
+    "columns": [
+      {
+        "name": "name!",
+        "ordinal": 0,
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "33f6dc41ee8cc794210e6e180be9a84ad13c5d478d0817174ae59659d3828959"
+}
