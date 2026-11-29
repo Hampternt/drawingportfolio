@@ -215,7 +215,7 @@
     // ── Edits ────────────────────────────────────────────────────────────────
     function wireSentence(pair) {
       var w = M.checkGraph(doc, G).filter(function (c) { return c.a === pair[0] && c.b === pair[1]; })[0];
-      return 'Wired ' + pair[0] + ' to ' + pair[1] + ', type ' + w.ft + (w.mismatch ? '. Type mismatch: ' + w.tt + '.' : '.');
+      return 'Wired ' + pair[0] + ' to ' + pair[1] + ', type ' + M.shownLabel(w.ft) + (w.mismatch ? '. Type mismatch: ' + M.shownLabel(w.tt) + '.' : '.');
     }
 
     function tryConnect(p, q) {

@@ -468,5 +468,35 @@ function canvasMeasure(name, n, doc) {
   eq(got, want, '\\s is the set node_size splits a note on');
 }
 
+// ── Long labels on many wires cost the plan, not wires × label length ──────
+// The case the server's test_long_labels_on_many_wires_… pins too: each label
+// is folded once per check, and the tag a wire shows is cut as the server's
+// problem lines are.
+{
+  const L = 50000, W = 5000;
+  const doc = { v: 1, root: 'main', graphs: { main: { nodes: {
+    a: { kind: 'machine', out: { p: 'T'.repeat(L) } },
+    b: { kind: 'machine', in: { x: 'U'.repeat(L) } },
+  }, wires: Array.from({ length: W }, () => ['a.p', 'b.x']) } } };
+  let t = Date.now();
+  const checked = M.checkGraph(doc, 'main');
+  for (const w of checked) M.portColor(w.ft);
+  const took = Date.now() - t;
+  eq(checked.filter((w) => w.mismatch).length, W, 'every wire of the long-label plan is a mismatch');
+  ok(took < 1000, 'checking and colouring it took ' + took + ' ms');
+  const same = JSON.parse(JSON.stringify(doc));
+  same.graphs.main.nodes.b.in.x = 'T'.repeat(L);
+  t = Date.now();
+  eq(M.checkGraph(same, 'main').filter((w) => w.mismatch).length, 0, 'and none when the labels agree');
+  ok(Date.now() - t < 1000, 'which is as quick');
+  const cut = M.shownLabel('T'.repeat(L));
+  eq(Array.from(cut).length, M.SHOWN_LABEL_CHARS + 1, 'a long label is cut to the server\'s length and an ellipsis');
+  ok(cut.endsWith('…'), 'and says so');
+  eq(M.shownLabel('Vec<Row>'), 'Vec<Row>', 'an ordinary label is whole');
+  eq(M.shownLabel('😀'.repeat(M.SHOWN_LABEL_CHARS)), '😀'.repeat(M.SHOWN_LABEL_CHARS), 'counted in code points, as Rust counts chars');
+  eq(Array.from(M.shownLabel('😀'.repeat(M.SHOWN_LABEL_CHARS + 1))).length, M.SHOWN_LABEL_CHARS + 1, 'and cut in them');
+  eq(M.portColor('Vec<Row>'), M.portColor(' vec<row> '), 'colours still fold case and spaces');
+}
+
 console.log((fails ? fails + ' FAILED, ' : '') + checks + ' checks' + (fails ? '' : ', all passed'));
 process.exitCode = fails ? 1 : 0;
