@@ -12,6 +12,27 @@
 //! `JSON.parse` reads. A document that uses the object key serde_json
 //! reserves for its own use is refused, anywhere in it, so no stored text
 //! can carry that key either.
+//!
+//! Why. serde_json keeps a parser from recursing without end by counting
+//! depth: 128 levels of nesting, then an error. Its own `Deserialize` for
+//! `Value` has one way around that count. When the crate's `raw_value`
+//! feature is on, an object whose key is the reserved one is not read as an
+//! object: the string it holds is handed to a *new* parser, with a new count,
+//! on the same stack. Nested inside itself, that recursion has no bound, and
+//! a stack overflow is not an error a handler can answer: it ends the
+//! process, the whole site with it. One unauthenticated request to the
+//! passkey login was enough. The feature is on in this binary whatever our
+//! own `Cargo.toml` says (cargo unifies features, and both axum and sqlx-core
+//! ask for it), so it cannot be switched off from here. The same key also
+//! let a document read differently here than in the browser, which is why it
+//! is refused rather than read as an ordinary key: a document carrying it
+//! could otherwise be stored, and read back later by code that does treat
+//! it specially.
+//!
+//! [`Tree`] reads each member of a list or an object through the same seed,
+//! so however deep the text goes it spends the one depth count of the parser
+//! it came from. The tests at the end of this file show both: the module
+//! refusing, and serde_json's own `Value` still behaving as described.
 
 use serde::de::{DeserializeSeed, Deserializer, Error as _, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Number, Value};
@@ -142,6 +163,32 @@ pub(crate) mod testkit {
     /// `text` as the value of the reserved key, as JSON.
     pub fn wrapped(text: &str) -> String {
         serde_json::json!({ RESERVED: text }).to_string()
+    }
+
+    /// Lists nested `depth` deep and nothing else.
+    pub fn deep(depth: usize) -> String {
+        format!("{}{}", "[".repeat(depth), "]".repeat(depth))
+    }
+
+    /// The reserved key's object nested in itself `levels` times, each level
+    /// inside 120 lists: under the parser's depth limit one level at a time,
+    /// far over it taken together. serde_json's own `Value` read each level
+    /// with a fresh depth count on the same stack, so before this module this
+    /// text ended the process with a stack overflow.
+    pub fn nested_reserved(levels: usize) -> String {
+        // Each level is written as a JSON string. Escaping its quotes and
+        // backslashes as `\u0022` and `\u005c`, rather than `\"` and `\\`,
+        // keeps the text growing with the level count instead of doubling.
+        let mut text = "1".to_string();
+        for _ in 0..levels {
+            let inner = text.replace('\\', "\\u005c").replace('"', "\\u0022");
+            text = format!(
+                r#"{}{{"{RESERVED}":"{inner}"}}{}"#,
+                "[".repeat(120),
+                "]".repeat(120)
+            );
+        }
+        text
     }
 }
 
@@ -283,5 +330,46 @@ mod tests {
         // The key's text as a value is nothing.
         let as_text = serde_json::json!({ "a": RESERVED }).to_string();
         assert!(is_plain(as_text.as_bytes()));
+    }
+
+    // ── Deeply nested input ─────────────────────────────────────────────────
+
+    /// What the module is for. serde_json counts nesting depth and stops at
+    /// 128 levels, but its own `Value` reads an object whose only key is the
+    /// reserved one as the JSON text in its value, with a new parser and a
+    /// new count on the same stack. Nested in itself, that has no bound: a
+    /// stack overflow, which ends the process rather than failing the
+    /// request. The `raw_value` feature that enables it is on in this binary
+    /// whatever `Cargo.toml` says (axum and sqlx both ask for it). The
+    /// controls below show serde_json still behaves that way, so if they ever
+    /// stop holding the module's reason is gone, though its refusal is not.
+    #[test]
+    fn test_nesting_is_an_error_not_a_crash() {
+        use super::testkit::{deep, nested_reserved};
+        assert!(from_str(&deep(100)).is_ok());
+        for depth in [5000, 200_000] {
+            let e = from_str(&deep(depth)).unwrap_err();
+            assert!(e.to_string().contains("recursion limit"), "{e}");
+        }
+        let keyed = format!("{}1{}", r#"{"a":"#.repeat(5000), "}".repeat(5000));
+        assert!(from_str(&keyed).is_err());
+
+        let nested = nested_reserved(150);
+        assert!(nested.len() < 300_000, "{}", nested.len());
+        assert!(from_str(&nested).is_err());
+        assert!(!is_plain(nested.as_bytes()));
+
+        // The controls: serde_json's own `Value` reads the text inside the
+        // reserved key, and reads three levels as 360 lists deep, past the
+        // 128 it allows plain lists.
+        let theirs: Value = serde_json::from_str(&wrapped("[1, 2]")).unwrap();
+        assert_eq!(theirs, serde_json::json!([1, 2]));
+        let theirs: Value = serde_json::from_str(&nested_reserved(3)).unwrap();
+        let (mut inner, mut lists) = (&theirs, 0);
+        while let Some(next) = inner.get(0) {
+            inner = next;
+            lists += 1;
+        }
+        assert_eq!(lists, 360);
     }
 }
