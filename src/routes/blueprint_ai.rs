@@ -493,6 +493,19 @@ async fn no_such_route(_token: BlueprintToken) -> Response {
     not_found()
 }
 
+/// `/api/blueprints/ai` with no trailing slash. nginx's rate-limited
+/// location is `/api/blueprints/ai/`, so this path is not limited there, and
+/// it answers without looking any token up (no `BlueprintToken`).
+async fn bare_prefix() -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        Json(serde_json::json!({
+            "errors": ["the index is /api/blueprints/ai/, with the trailing slash"]
+        })),
+    )
+        .into_response()
+}
+
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/api/blueprints/ai/", get(index).fallback(no_such_route))
@@ -516,8 +529,13 @@ pub fn router() -> Router<Arc<AppState>> {
                 .fallback(no_such_route)
                 .layer(DefaultBodyLimit::max(blueprint_doc::MAX_PAYLOAD + 1024)),
         )
-        .route("/api/blueprints/ai", any(no_such_route))
+        // Without its trailing slash the prefix is outside nginx's limited
+        // location, so it never reaches the token lookup: a plain 404 that
+        // names the index.
+        .route("/api/blueprints/ai", any(bare_prefix))
         .route("/api/blueprints/ai/{project}", any(no_such_route))
+        .route("/api/blueprints/ai/{project}/", any(no_such_route))
+        .route("/api/blueprints/ai/{project}/{plan}/", any(no_such_route))
         .route(
             "/api/blueprints/ai/{project}/{plan}/{*rest}",
             any(no_such_route),
@@ -1600,13 +1618,16 @@ mod tests {
         let src = include_str!("blueprint_ai.rs");
         let code = &src[..src.find("#[cfg(test)]").unwrap()];
         let handlers = code.matches("async fn ").count();
-        assert_eq!(handlers, 6);
-        // Five routes, and the catch-all that answers every other shape.
+        assert_eq!(handlers, 7);
+        // Five routes and the catch-all that answers every other shape take
+        // the token; the bare prefix, which nginx does not limit, takes
+        // nothing at all.
         assert_eq!(
             code.matches("token: BlueprintToken,").count()
                 + code.matches("_token: BlueprintToken)").count(),
-            handlers
+            handlers - 1
         );
+        assert!(code.contains("async fn bare_prefix() -> Response"));
         for banned in [
             "OptionalOwner(",
             "RequireOwner(",
@@ -1767,8 +1788,10 @@ mod tests {
         let w = world().await;
         let token = mint_as_owner(&w, "writer", "write", "").await;
         let shapes = [
-            ("GET", "/api/blueprints/ai"),
             ("PUT", "/api/blueprints/ai/request-flow.json"),
+            ("GET", "/api/blueprints/ai/drawingportfolio/"),
+            ("GET", "/api/blueprints/ai/drawingportfolio/scratch/"),
+            ("GET", "/api/blueprints/ai/drawingportfolio/scratch.json/"),
             ("GET", "/api/blueprints/ai/drawingportfolio"),
             ("POST", "/api/blueprints/ai/drawingportfolio"),
             ("POST", "/api/blueprints/ai/x/revert/1"),
@@ -1796,6 +1819,33 @@ mod tests {
                     "{method} {uri}: {}",
                     a.body
                 );
+            }
+        }
+    }
+
+    /// The prefix without its trailing slash is outside nginx's limit, so it
+    /// is a plain 404 that never looks a token up: with the database closed
+    /// it still answers at once, token or not.
+    #[tokio::test]
+    async fn test_the_bare_prefix_is_a_404_that_looks_nothing_up() {
+        let w = world().await;
+        let token = mint_as_owner(&w, "reader", "read", "").await;
+        w.pool.close().await;
+        for method in ["GET", "PUT", "POST"] {
+            for auth in [
+                None,
+                Some(format!("Bearer {token}")),
+                Some("Bearer bp_x".into()),
+            ] {
+                let mut b = axum::http::Request::builder()
+                    .method(method)
+                    .uri("/api/blueprints/ai");
+                if let Some(a) = &auth {
+                    b = b.header("authorization", a);
+                }
+                let a = send(&w.app, b.body(axum::body::Body::empty()).unwrap()).await;
+                assert_eq!(a.status, StatusCode::NOT_FOUND, "{method} {auth:?}");
+                assert!(a.body.contains("trailing slash"), "{}", a.body);
             }
         }
     }

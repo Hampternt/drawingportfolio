@@ -734,8 +734,19 @@ mod tests {
             ai(&app, &[("authorization", &bearer)]).await.0,
             StatusCode::OK
         );
-        let row = &crate::db::list_blueprint_tokens(&pool, owner).await[0];
-        assert!(row.last_used_at.is_some(), "a request marks it used");
+        // The touch runs in a task of its own, after the answer.
+        let mut used = false;
+        for _ in 0..50 {
+            if crate::db::list_blueprint_tokens(&pool, owner).await[0]
+                .last_used_at
+                .is_some()
+            {
+                used = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(used, "a request marks it used");
 
         assert!(crate::db::revoke_blueprint_token(&pool, id, owner)
             .await

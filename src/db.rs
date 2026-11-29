@@ -666,10 +666,6 @@ pub async fn delete_collection(pool: &DbPool, id: i64) -> bool {
     }
 }
 
-/// Replaces a post's tag set wholesale. Callers pass already-normalized tags
-/// (`normalize_tags` is applied once, at the form/PATCH edge) — this function
-/// does not re-normalize. `false` if the post does not exist; the `tags`
-/// table gains no new row in that case.
 /// A transaction that takes SQLite's write lock as it opens, for a function
 /// that reads and then writes. A plain (deferred) transaction reads under a
 /// shared lock and then asks for the write lock; if another connection holds
@@ -683,6 +679,10 @@ async fn begin_immediate(
     pool.begin_with("BEGIN IMMEDIATE").await
 }
 
+/// Replaces a post's tag set wholesale. Callers pass already-normalized tags
+/// (`normalize_tags` is applied once, at the form/PATCH edge) — this function
+/// does not re-normalize. `false` if the post does not exist; the `tags`
+/// table gains no new row in that case.
 pub async fn set_post_tags(pool: &DbPool, post_id: i64, tags: &[String]) -> bool {
     let mut tx = match begin_immediate(pool).await {
         Ok(tx) => tx,
@@ -3402,8 +3402,8 @@ pub async fn revoke_blueprint_token(
 /// which the extractor answers `503`, never the `401` that means "revoked".
 ///
 /// `last_used_at` is then written by [`touch_blueprint_token`], at most once
-/// a minute per token and best-effort, so the panel's "last used" is right
-/// to the minute.
+/// a minute per token, best-effort and in a task of its own that the request
+/// does not wait for, so the panel's "last used" is right to the minute.
 pub async fn use_blueprint_token(
     pool: &DbPool,
     token_hash: &str,
@@ -3425,7 +3425,11 @@ pub async fn use_blueprint_token(
         return Ok(None);
     };
     if r.stale {
-        touch_blueprint_token(pool, r.id).await;
+        // Not awaited: a touch that waits for a busy database must not hold
+        // the request it belongs to (up to the busy timeout, every time,
+        // since a failed touch stays due).
+        let (pool, id) = (pool.clone(), r.id);
+        tokio::spawn(async move { touch_blueprint_token(&pool, id).await });
     }
     Ok(Some(BlueprintTokenAuth {
         id: r.id,
@@ -7257,13 +7261,26 @@ mod tests {
             .unwrap();
 
         assert!(use_blueprint_token(&pool, "fresh").await.unwrap().is_some());
+        // A token due its touch is let in without waiting for the lock: the
+        // touch is not the request's to wait for (this pool would wait 200 ms).
+        let t = std::time::Instant::now();
         assert!(use_blueprint_token(&pool, "due").await.unwrap().is_some());
+        assert!(
+            t.elapsed() < std::time::Duration::from_millis(150),
+            "{:?}",
+            t.elapsed()
+        );
         assert!(use_blueprint_token(&pool, "nope").await.unwrap().is_none());
 
         sqlx::query("ROLLBACK").execute(&mut writer).await.unwrap();
         drop(writer);
         pool.close().await;
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// The touch runs in a task of its own; this gives it time to land.
+    async fn touch_settles() {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }
 
     /// `last_used_at` is written at most once a minute per token.
@@ -7294,16 +7311,19 @@ mod tests {
         };
         assert_eq!(last().await, None);
         use_blueprint_token(&pool, "t").await.unwrap().unwrap();
+        touch_settles().await;
         assert!(last().await.is_some(), "the first use marks it");
 
         set("datetime('now', '-30 seconds')").await;
         let before = last().await;
         use_blueprint_token(&pool, "t").await.unwrap().unwrap();
+        touch_settles().await;
         assert_eq!(last().await, before, "within the minute: not written");
 
         set("datetime('now', '-2 minutes')").await;
         let before = last().await;
         use_blueprint_token(&pool, "t").await.unwrap().unwrap();
+        touch_settles().await;
         assert_ne!(last().await, before, "after it: written");
     }
 
