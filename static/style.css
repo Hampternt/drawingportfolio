@@ -4894,7 +4894,11 @@ body.site-dark .bp-snippet__text:focus-visible { outline: none; border-color: va
 /* The list: a real table that scrolls sideways inside its frame when the
    panel is narrower than its seven columns. */
 body.site-dark .bp-toklist { display: flex; flex-direction: column; gap: var(--space-4); }
+/* position: relative makes the frame the containing block of the Revoke
+   column's visually hidden heading. Without it that absolutely positioned
+   span sits outside the frame's clipping and widens the whole page on a phone. */
 body.site-dark .bp-toklist__scroll {
+  position: relative;
   overflow-x: auto;
   border: var(--border-width) solid var(--border-subtle);
   border-radius: var(--radius-md);
