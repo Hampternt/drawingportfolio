@@ -3427,9 +3427,17 @@ pub async fn use_blueprint_token(
     if r.stale {
         // Not awaited: a touch that waits for a busy database must not hold
         // the request it belongs to (up to the busy timeout, every time,
-        // since a failed touch stays due).
-        let (pool, id) = (pool.clone(), r.id);
-        tokio::spawn(async move { touch_blueprint_token(&pool, id).await });
+        // since a failed touch stays due). And one at a time: each touch
+        // holds a pooled connection while it waits, so a touch per request
+        // would fill the pool and stall every page. A token skipped here is
+        // still due, and the next request touches it.
+        if let Some(guard) = TouchGuard::try_start() {
+            let (pool, id) = (pool.clone(), r.id);
+            tokio::spawn(async move {
+                touch_blueprint_token(&pool, id).await;
+                drop(guard);
+            });
+        }
     }
     Ok(Some(BlueprintTokenAuth {
         id: r.id,
@@ -3438,6 +3446,28 @@ pub async fn use_blueprint_token(
         scope: TokenScope::from_row(&r.scope),
         reach: PlanReach::from_row(r.plan_id),
     }))
+}
+
+/// Whether a token touch is out. At most one at a time, process-wide.
+static TOUCHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The one touch allowed out; dropping it lets the next one start.
+struct TouchGuard;
+
+impl TouchGuard {
+    fn try_start() -> Option<TouchGuard> {
+        use std::sync::atomic::Ordering;
+        TOUCHING
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| TouchGuard)
+    }
+}
+
+impl Drop for TouchGuard {
+    fn drop(&mut self) {
+        TOUCHING.store(false, std::sync::atomic::Ordering::Release);
+    }
 }
 
 /// Marks a token used now. Best-effort: a failure is logged and the request
@@ -7280,7 +7310,7 @@ mod tests {
 
     /// The touch runs in a task of its own; this gives it time to land.
     async fn touch_settles() {
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
 
     /// `last_used_at` is written at most once a minute per token.
@@ -7309,10 +7339,22 @@ mod tests {
                 .unwrap();
             }
         };
+        // A due token is touched by a request, or (when another touch is
+        // out: one at a time, process-wide, and other tests run alongside)
+        // by a later one, since it stays due until it is.
+        let touched_by_use = || async {
+            let before = last().await;
+            for _ in 0..50 {
+                use_blueprint_token(&pool, "t").await.unwrap().unwrap();
+                touch_settles().await;
+                if last().await != before {
+                    return true;
+                }
+            }
+            false
+        };
         assert_eq!(last().await, None);
-        use_blueprint_token(&pool, "t").await.unwrap().unwrap();
-        touch_settles().await;
-        assert!(last().await.is_some(), "the first use marks it");
+        assert!(touched_by_use().await, "the first use marks it");
 
         set("datetime('now', '-30 seconds')").await;
         let before = last().await;
@@ -7321,10 +7363,7 @@ mod tests {
         assert_eq!(last().await, before, "within the minute: not written");
 
         set("datetime('now', '-2 minutes')").await;
-        let before = last().await;
-        use_blueprint_token(&pool, "t").await.unwrap().unwrap();
-        touch_settles().await;
-        assert_ne!(last().await, before, "after it: written");
+        assert!(touched_by_use().await, "after it: written");
     }
 
     /// A revoke that lands between a token's lookup and its touch is not
@@ -7543,5 +7582,31 @@ mod tests {
             assert!(body.contains("begin_immediate(pool)"), "{f}");
             assert!(!body.contains("pool.begin()"), "{f}");
         }
+    }
+
+    /// One token touch at a time: a second cannot start while the first is
+    /// out, and can once it is done. Tests share the process-wide flag, so
+    /// this asks only what its own guard implies.
+    #[test]
+    fn test_only_one_touch_is_out_at_a_time() {
+        // Another test's touch may be out; wait it out.
+        let first = loop {
+            if let Some(g) = TouchGuard::try_start() {
+                break g;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert!(
+            TouchGuard::try_start().is_none(),
+            "a second while one is out"
+        );
+        drop(first);
+        let again = loop {
+            if let Some(g) = TouchGuard::try_start() {
+                break g;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        drop(again);
     }
 }

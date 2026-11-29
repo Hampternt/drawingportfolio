@@ -735,8 +735,11 @@ mod tests {
             StatusCode::OK
         );
         // The touch runs in a task of its own, after the answer.
+        // One touch at a time, process-wide (other tests run alongside): a
+        // token still due is touched by a later request if not by this one.
         let mut used = false;
         for _ in 0..50 {
+            ai(&app, &[("authorization", &bearer)]).await;
             if crate::db::list_blueprint_tokens(&pool, owner).await[0]
                 .last_used_at
                 .is_some()
