@@ -9,9 +9,12 @@
 --
 -- Everything belongs to the owner (the one users row with is_owner = 1). It
 -- makes two projects, the ones the design canvas's boards show:
---   drawingportfolio  four plans: request-flow (the demo's request flow),
+--   drawingportfolio  five plans: request-flow (the demo's request flow),
 --                     blueprint-planner (one dangling wire, a folded type
---                     label), sorting-board, and scratch (empty)
+--                     label), sorting-board, scratch (empty), and csv-import
+--                     (twelve boxes in one tall column, as an AI's write from
+--                     scratch lands today, with a cycle and two unwired
+--                     boxes: the plan to press Arrange on)
 --   garden-sensor     no plans: the empty-project state
 -- Re-running replaces the previous seed: it deletes the owner's projects of
 -- those two names, their plans and those plans' revisions first.
@@ -42,6 +45,9 @@ INSERT INTO blueprint_plans (project_id, name, payload, rev)
   FROM blueprint_projects WHERE name = 'drawingportfolio' AND user_id = (SELECT id FROM users WHERE is_owner = 1);
 INSERT INTO blueprint_plans (project_id, name, payload, rev)
   SELECT id, 'scratch', '{"v":1,"root":"main","graphs":{"main":{"nodes":{},"wires":[]}},"layout":{}}', 1
+  FROM blueprint_projects WHERE name = 'drawingportfolio' AND user_id = (SELECT id FROM users WHERE is_owner = 1);
+INSERT INTO blueprint_plans (project_id, name, payload, rev)
+  SELECT id, 'csv-import', '{"v":1,"root":"main","graphs":{"main":{"nodes":{"summary":{"kind":"machine","status":"planned","note":"what landed, what was skipped","in":{"saved":"Count","errors":"Vec<ParseError>"},"out":{"html":"Html"}},"upload":{"kind":"machine","status":"done","note":"file picker, 2 MB cap","in":{},"out":{"file":"Csv"}},"writer":{"kind":"machine","status":"planned","note":"one transaction per import","in":{"entries":"Vec<Entry>"},"out":{"saved":"Count"}},"catalog":{"kind":"machine","status":"done","note":"the shared food catalog","in":{},"out":{"foods":"Catalog"}},"parse":{"kind":"machine","status":"building","note":"csv crate, header row required","in":{"csv":"Csv"},"out":{"rows":"Vec<Row>","errors":"Vec<ParseError>"}},"toast":{"kind":"machine","status":"idea","note":"","in":{"html":"Html"},"out":{}},"review":{"kind":"machine","status":"idea","note":"rows a person has to look at","in":{"bad":"Vec<Row>","unknown":"Vec<Row>","errors":"Vec<ParseError>"},"out":{"fixed":"Vec<Row>"}},"validate":{"kind":"machine","status":"building","note":"dates, grams, slot names","in":{"rows":"Vec<Row>","fixed":"Vec<Row>"},"out":{"ok":"Vec<Row>","bad":"Vec<Row>"}},"dedupe":{"kind":"machine","status":"planned","note":"same day + food + grams","in":{"rows":"Vec<Row>"},"out":{"rows":"Vec<Row>"}},"match_foods":{"kind":"machine","status":"planned","note":"name to catalog id, fuzzy","in":{"rows":"Vec<Row>","foods":"Catalog"},"out":{"entries":"Vec<Entry>","unknown":"Vec<Row>"}},"rate_limit":{"kind":"machine","status":"idea","note":"one import a minute per user","in":{},"out":{}},"undo_import":{"kind":"machine","status":"idea","note":"delete by import id","in":{},"out":{}}},"wires":[["upload.file","parse.csv"],["parse.rows","validate.rows"],["parse.errors","review.errors"],["validate.ok","dedupe.rows"],["validate.bad","review.bad"],["dedupe.rows","match_foods.rows"],["catalog.foods","match_foods.foods"],["match_foods.entries","writer.entries"],["match_foods.unknown","review.unknown"],["review.fixed","validate.fixed"],["writer.saved","summary.saved"],["parse.errors","summary.errors"],["summary.html","toast.html"]]}},"layout":{"main/summary":[0,0],"main/upload":[0,11],"main/writer":[0,22],"main/catalog":[0,33],"main/parse":[0,44],"main/toast":[0,55],"main/review":[0,66],"main/validate":[0,77],"main/dedupe":[0,88],"main/match_foods":[0,99],"main/rate_limit":[0,110],"main/undo_import":[0,121]}}', 1
   FROM blueprint_projects WHERE name = 'drawingportfolio' AND user_id = (SELECT id FROM users WHERE is_owner = 1);
 INSERT INTO blueprint_revisions (plan_id, rev, payload, author, created_at, updated_at)
   SELECT pl.id, pl.rev, pl.payload, 'browser', pl.updated_at, pl.updated_at
