@@ -633,6 +633,7 @@
         case '<': follow(false); break;
         case 'w': case 'W': if (!editable) return; startKeyboardWire(); break;
         case 'a': case 'A': if (!editable) return; addMachineAt(M.toWorld(view, U, centre()[0], centre()[1])); break;
+        case 'l': case 'L': if (!editable) return; arrange(); break;
         case 'Delete': case 'Backspace': if (!editable) return; deleteSelection(); break;
         default: return;
       }
@@ -1078,6 +1079,80 @@
       announce: announce,
     };
 
+    // ── Arrange ──────────────────────────────────────────────────────────────
+    // Posts the document to the server's arranger and applies the positions
+    // it answers as one edit: one undo step, saved like a drag. The question
+    // writes nothing, so it does not wait for the save queue; instead an
+    // answer lands only if the document is still exactly what was sent and
+    // the tab still edits (arrangeVerdict). One question at a time.
+    var arrangeUrl = editable ? (rootEl.dataset.arrange || '') : '';
+    var arrangeBtn = rootEl.querySelector('[data-bp-action="arrange"]');
+    var arranging = false, arrangeNoteTimer = 0;
+    var arrangeLabel = arrangeBtn ? arrangeBtn.innerHTML : '';
+
+    // The button's own words: "Arranging…" while asked, a short refusal for
+    // a few seconds after a failure (the reason is spoken and in its title).
+    function arrangeNote(text, why) {
+      if (!arrangeBtn || gone) return;
+      clearTimeout(arrangeNoteTimer);
+      arrangeBtn.setAttribute('aria-busy', text === 'Arranging…' ? 'true' : 'false');
+      if (!text) { arrangeBtn.innerHTML = arrangeLabel; arrangeBtn.title = 'Lay the graph out by its wires (L)'; return; }
+      arrangeBtn.textContent = text;
+      if (why) arrangeBtn.title = why;
+      if (text !== 'Arranging…') arrangeNoteTimer = setTimeout(function () { arrangeNote(''); }, 4000);
+    }
+
+    function arrangeFailed(why) {
+      arrangeNote('Not arranged', why);
+      announce('Not arranged: ' + why);
+    }
+
+    function arrange() {
+      if (!editable || paused || gone || reverting || !arrangeUrl) return;
+      if (arranging) { announce('Still arranging.'); return; }
+      if (!Object.keys(doc.graphs[G].nodes).length) { announce('Nothing to arrange.'); return; }
+      var errs = M.validate(doc);
+      if (errs.length) { arrangeFailed(errs[0]); return; }
+      var sent = JSON.stringify(doc);
+      arranging = true;
+      arrangeNote('Arranging…');
+      fetch(arrangeUrl + '?graph=' + encodeURIComponent(G), {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: sent,
+      }).then(function (res) {
+        return res.json().catch(function () { return null; }).then(function (j) { return { res: res, j: j }; });
+      }).then(function (r) {
+        arranging = false;
+        if (gone) return;
+        var res = r.res, j = r.j;
+        if (res.redirected || res.status === 401) { arrangeFailed('signed out — sign in again in another tab'); return; }
+        if (res.status === 404) { arrangeFailed('this plan no longer exists'); return; }
+        if (!res.ok || !j || !j.layout) {
+          arrangeFailed((j && j.errors && j.errors[0]) || 'the server could not lay it out');
+          return;
+        }
+        var state = { editable: editable, paused: paused, reverting: reverting, gone: gone };
+        if (!M.arrangeVerdict(state, sent, JSON.stringify(doc))) {
+          arrangeNote('');
+          announce('The plan changed while it was being arranged, so nothing moved. Press Arrange again.');
+          return;
+        }
+        var moved = 0;
+        var err = edit(function (work) { moved = M.applyArrange(work, G, j.layout); return ''; });
+        arrangeNote('');
+        if (err) { arrangeFailed(err); return; }
+        if (!moved) { announce('Already arranged.'); return; }
+        fit();
+        var n = Object.keys(doc.graphs[G].nodes).length;
+        announce('Arranged ' + n + (n === 1 ? ' machine' : ' machines') + '. Ctrl + Z to undo.');
+      }).catch(function () {
+        arranging = false;
+        if (!gone) arrangeFailed('the server did not answer');
+      });
+    }
+
     // ── Toolbar ──────────────────────────────────────────────────────────────
     var actions = {
       fit: fit,
@@ -1088,6 +1163,7 @@
       actions.undo = function () { step(undo, redo, 'undo'); };
       actions.redo = function () { step(redo, undo, 'redo'); };
       actions.add = function () { addMachineAt(M.toWorld(view, U, centre()[0], centre()[1])); };
+      actions.arrange = arrange;
     }
     rootEl.querySelectorAll('[data-bp-action]').forEach(function (b) {
       var act = actions[b.dataset.bpAction];
@@ -1122,6 +1198,7 @@
         gone = true;
         clearTimeout(saveTimer);
         clearInterval(pollTimer);
+        clearTimeout(arrangeNoteTimer);
       },
       attached: function () { return rootEl.isConnected; },
       poll: poll,

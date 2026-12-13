@@ -1148,6 +1148,11 @@ mod tests {
         // Read-only: no form, no edit control, no owner data.
         assert!(!html.contains("<form"), "the demo carries a form");
         assert!(!html.contains("data-bp-action=\"add\""));
+        assert!(!html.contains("data-bp-action=\"arrange\""));
+        assert!(
+            !html.contains("data-arrange="),
+            "the demo has nowhere to arrange"
+        );
         assert!(!html.contains("bp-rail"));
         assert!(
             !html.contains("drawingportfolio</"),
@@ -1297,6 +1302,15 @@ mod tests {
             "the rail marks the open plan"
         );
         assert!(html.contains("<title>request-flow · Blueprints</title>"));
+        // The Arrange button, the URL it posts to, and the script that reads
+        // both.
+        assert!(html.contains(r#"data-bp-action="arrange""#));
+        assert!(html.contains(&format!(
+            r#"data-arrange="/api/blueprints/{}/{}/arrange""#,
+            w.pid, w.plid
+        )));
+        const APP: &str = include_str!("../../static/blueprint-app.js");
+        assert!(APP.contains("dataset.arrange") && APP.contains(r#"[data-bp-action="arrange"]"#));
     }
 
     // ── Writes ──────────────────────────────────────────────────────────────
