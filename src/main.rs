@@ -12,6 +12,7 @@
 // e.g. `db::connect(...)` or `routes::feed::router()`.
 mod assets; // Cache-busting version string for /static/ asset URLs
 mod blueprint_doc; // Blueprints: a plan document's validation, counts and outline
+mod blueprint_layout; // Blueprints: the arranger, laying a graph out by its wires
 mod blueprint_token; // Blueprints: minting and hashing the tokens an AI authenticates with
 mod db; // All database queries (SQLite via sqlx)
 mod middleware; // Extractors: AuthSession, RequireAdmin, OptionalAdmin, BlueprintToken, LocalhostOnly

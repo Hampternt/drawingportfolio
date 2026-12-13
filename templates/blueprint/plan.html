@@ -8,8 +8,10 @@
    editor's two URLs; data-rev is the rev the page was rendered at, which the
    first save sends as If-Match. data-rev-url is where the tab asks, now and
    then, whether an AI or another tab has saved a newer rev. data-history is
-   the History tab's fragment, fetched again after each save. #}
-{% block bp_attrs %}id="bp-app" data-mode="{% if editable %}edit{% else %}read{% endif %}" data-rev="{{ rev }}" data-save="{{ save_url }}" data-outline="{{ outline_url }}" data-rev-url="{{ rev_url }}" data-history="{{ history_url }}" hx-history="false"{% endblock %}
+   the History tab's fragment, fetched again after each save. data-arrange is
+   where the Arrange button posts the document to have it laid out; it writes
+   nothing, and the answer is applied as one edit. #}
+{% block bp_attrs %}id="bp-app" data-mode="{% if editable %}edit{% else %}read{% endif %}" data-rev="{{ rev }}" data-save="{{ save_url }}" data-outline="{{ outline_url }}" data-rev-url="{{ rev_url }}" data-history="{{ history_url }}" data-arrange="{{ arrange_url }}" hx-history="false"{% endblock %}
 
 {% block bp_main %}
 <div class="bp-main">
@@ -43,6 +45,7 @@
     {% endif %}
     {% include "blueprint/partials/zoom.html" %}
     {% if editable %}
+    <button type="button" class="hm-btn hm-btn--sm" data-bp-action="arrange" aria-keyshortcuts="L" title="Lay the graph out by its wires (L)">Arrange <kbd class="hm-kbd">L</kbd></button>
     <button type="button" class="hm-btn hm-btn--sm hm-btn--primary" data-bp-action="add">Add machine <kbd class="hm-kbd">A</kbd></button>
     {% endif %}
     </div>
