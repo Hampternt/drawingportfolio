@@ -5578,9 +5578,14 @@ body.site-dark .bp-port {
   height: 1.5rem;
   padding: 0 0.875rem;
   white-space: nowrap;
-  cursor: crosshair;
 }
 body.site-dark .bp-port--out { flex-direction: row-reverse; }
+/* The crosshair is where a wire starts: the dot, the name and the type, and
+   only in an editor that can still wire. The rest of the row keeps the
+   machine's grab, and the demo and the read view never wire at all. */
+body.site-dark [data-mode="edit"] .bp-viewport:not(.is-paused) .bp-port__dot,
+body.site-dark [data-mode="edit"] .bp-viewport:not(.is-paused) .bp-port__name,
+body.site-dark [data-mode="edit"] .bp-viewport:not(.is-paused) .bp-port__type { cursor: crosshair; }
 body.site-dark .bp-port__name { color: var(--ink-100); }
 body.site-dark .bp-port__type { color: var(--bp-port); }
 /* The dot is 0.625u and centred on the node's outer edge, where the model
