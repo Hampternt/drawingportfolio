@@ -1,6 +1,6 @@
 # Blueprints: minor visual and feedback polish
 
-**Status:** approved (owner, 2026-12-13)
+**Status:** built (approved by the owner 2026-12-13)
 
 Issue #38. Spec: the design doc "Blueprints visual and feedback polish"
 (https://claude.ai/artifact/GsmVb86ewSYxPuMvz4mprB). On 2026-12-13 the owner
@@ -123,4 +123,70 @@ inspector instead of dropping a new machine on top of it. No new capability.
 
 ## Built
 
-(written at handover)
+2026-12-13, on `kepler/38-feat/blueprint-presses-double-click` (merges into
+`dev`).
+
+**What changed**
+
+- `static/blueprint-app.js`: a press on a port's dot, name or type in edit
+  mode starts a pending `port` drag. `tick()` turns it into the wire once the
+  pointer has moved 0.25u. Released before that, `endDrag` selects the
+  machine and opens nothing. A press on the rest of the row falls through to
+  the machine's select-and-drag path. `onDouble` hit-tests with
+  `document.elementFromPoint`: on a machine it selects it and calls
+  `insp.focusField(name, hit)`, and on empty grid it adds a machine as before.
+- `static/blueprint-inspector.js`: `focusField(name, hit)` maps the hit part
+  to its own `data-key`, switches to Inspect, and focuses and selects the
+  field after the pending build (`selectNext`).
+- `static/style.css`: the crosshair moved off `.bp-port` and onto the dot,
+  name and type, under `[data-mode="edit"] .bp-viewport:not(.is-paused)`.
+  Everywhere else the row inherits the machine's grab.
+- `templates/blueprint/partials/keys.html` and `templates/blueprint/plan.html`:
+  the copy now names the new gestures.
+
+**Different from the plan, and why**
+
+- The crosshair also stays off while the editor is paused behind the
+  "changed elsewhere" banner (`:not(.is-paused)`), since nothing can wire
+  then. A revert in flight sets `editable = false` without `is-paused`, so
+  the crosshair still shows during a revert. That is cosmetic: no wire can
+  start.
+- The keys panel's Wire line changed as well as its Edit line ("drag a
+  port's dot, name or type to a port").
+- Shift + click on a port toggles the machine in the selection, as Shift +
+  click on its body does. Esc cancels a pending port press.
+
+**Proof**
+
+Headless Chromium (Playwright's bundled build) against the seeded dev DB as
+the owner, 17 checks, all PASS: the crosshair only on dot, name and type; a
+row-middle drag moves the machine; a drag from the name wires (12 → 13
+wires); a drag from the dot into grid opens the add box and Esc closes it;
+a click on the name selects with no box; a double-click on the title, a port
+name, a port type, a note line and the row middle each land in `name`,
+`port-in-0-name`, `port-in-0-type`, `note` and `name`, text fully selected,
+Inspect shown from the Outline tab, with the machine count unchanged; a
+double-click on grid adds one; the demo has no crosshair, and a double-click
+there changes nothing. No console errors on `/blueprints`, `/blueprints/1`
+or a plan page, apart from the dev server's missing `/favicon.ico`, which
+was already there before this change. The read view was not rendered: the
+same `editable` checks and the `data-mode="edit"` selector keep it out.
+
+Full gate, `./scripts/verify.sh`:
+
+```
+=== cargo fmt --check
+=== cargo clippy
+=== cargo test
+test result: ok. 542 passed; 0 failed
+test result: ok. 2 passed; 0 failed
+test result: ok. 8 passed; 0 failed
+test result: ok. 709 passed; 0 failed
+test result: ok. 255 passed; 0 failed
+=== node --check (static JS)
+=== node (the board suites)
+ok   docs/design/sorting-live/src/model.test.js — passed 265/265 checks
+ok   docs/design/sorting-live/src/board.test.js — passed 193/193 checks
+ok   tests/js/blueprint-model.test.js — 486 checks, all passed
+VERIFY OK — fmt, clippy, tests, JS syntax, board suites all clean.
+```

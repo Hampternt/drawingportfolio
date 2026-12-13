@@ -27,6 +27,12 @@ from this file on 2026-08-12; `git log docs/WORKTREES.md` recovers them.
 
 ## Streams
 
+- **Blueprints #38, port presses and machine double-click**
+  (`kepler/38-feat/blueprint-presses-double-click`, Kepler worktree
+  `~/kepler/drawingportfolio-38-feat-blueprint-presses-double-click-bd71b17d`;
+  merges → `dev`) — built 2026-12-13, waiting on the owner's walkthrough.
+  Plan: `docs/manifests/2026-12-13-blueprints-polish.md`. The sibling
+  `kepler/38-feat/blueprint-visual-feedback-polish` holds nothing of its own.
 - **Blueprints part 2** (`kepler/29-feat/blueprint-planner-2`, the Kepler
   task worktree's branch, standing in for the planned `feat/blueprints-ai-api`)
   — S4–S6 **LANDED** 2026-11-29 (`dev → master`, after the owner's go): the AI
