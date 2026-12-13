@@ -30,7 +30,8 @@ from this file on 2026-08-12; `git log docs/WORKTREES.md` recovers them.
 - **Blueprints #38, port presses and machine double-click**
   (`kepler/38-feat/blueprint-presses-double-click`, Kepler worktree
   `~/kepler/drawingportfolio-38-feat-blueprint-presses-double-click-bd71b17d`;
-  merges → `dev`) — built 2026-12-13, waiting on the owner's walkthrough.
+  merges → `dev`) — **LANDED** in `dev` 2026-12-13 (#47), on the owner's go
+  before their walkthrough; `dev → master` is the release.
   Plan: `docs/manifests/2026-12-13-blueprints-polish.md`. The sibling
   `kepler/38-feat/blueprint-visual-feedback-polish` holds nothing of its own.
 - **Blueprints part 2** (`kepler/29-feat/blueprint-planner-2`, the Kepler

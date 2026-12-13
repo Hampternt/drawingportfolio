@@ -1,6 +1,6 @@
 # Blueprints: minor visual and feedback polish
 
-**Status:** built (approved by the owner 2026-12-13)
+**Status:** merged to `dev` 2026-12-13 (#47), on the owner's go before their walkthrough; the "Test it yourself" steps are still to run
 
 Issue #38. Spec: the design doc "Blueprints visual and feedback polish"
 (https://claude.ai/artifact/GsmVb86ewSYxPuMvz4mprB). On 2026-12-13 the owner
