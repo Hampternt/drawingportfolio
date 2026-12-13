@@ -25,6 +25,9 @@
     return parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
   }
 
+  // The parts of a port row a wire starts from.
+  var PORT_PARTS = '.bp-port__dot, .bp-port__name, .bp-port__type';
+
   function isField(t) {
     return t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable);
   }
@@ -318,17 +321,20 @@
       if (e.button !== 0) return;
 
       var nodeEl = target.closest('.bp-node');
-      var portEl = target.closest('.bp-port');
+      // Only the parts of a port row that look like a port start a wire: the
+      // dot (with its 2.75u target) and the name and type text. The rest of
+      // the row is the machine's, like its header.
+      var partEl = target.closest(PORT_PARTS);
+      var portEl = partEl && partEl.closest('.bp-port');
       var wireEl = target.closest('.bp-wire');
       if (nodeEl && portEl && editable) {
         e.preventDefault();
         var from = { node: nodeEl.dataset.node, side: portEl.dataset.side, port: portEl.dataset.port };
         var xy = M.portXY(v.geo(), from.node, from.side, from.port);
         from.x = xy[0]; from.y = xy[1];
-        kbWire = null;
-        v.mark('from', from);
-        v.setGhost(from, xy);
-        beginDrag(e, { mode: 'wire', s: p, from: from, target: null });
+        // Not a wire yet: it becomes one once the pointer moves (see tick()).
+        // Let go before that, it is a click on the machine.
+        beginDrag(e, { mode: 'port', s: p, from: from, target: null, shift: e.shiftKey });
         return;
       }
       if (nodeEl) {
@@ -399,6 +405,13 @@
         syncGhost();
         return;
       }
+      if (drag.mode === 'port') {
+        // The same 0.25u a right-drag and a box select wait for.
+        if (Math.hypot(p[0] - drag.s[0], p[1] - drag.s[1]) <= 0.25 * U) return;
+        drag.mode = 'wire';
+        kbWire = null;
+        v.mark('from', drag.from);
+      }
       if (drag.mode === 'wire') {
         var w = M.toWorld(view, U, p[0], p[1]);
         var want = drag.from.side === 'out' ? 'in' : 'out';
@@ -431,6 +444,16 @@
       drag = null;
       if (e && viewport.hasPointerCapture(d.pointerId)) viewport.releasePointerCapture(d.pointerId);
       viewport.classList.remove('is-panning');
+      if (d.mode === 'port') {
+        // A press on a port that never moved: select the machine, as a click
+        // anywhere else on it does. It opens nothing.
+        if (cancelled) return;
+        var name = d.from.node;
+        if (!doc.graphs[G].nodes[name]) return;
+        if (d.shift && sel.has(name)) { sel.delete(name); if (primary === name) primary = null; updateSel(); }
+        else selectOnly(name, d.shift);
+        return;
+      }
       if (d.mode === 'wire') {
         // The drop is judged where the pointer let go, not at the last frame.
         if (!cancelled && e) {
@@ -485,11 +508,32 @@
       zoomBy(Math.exp(-dy * 0.0015), local(e));
     }
 
+    // The first press of a double-click puts pointer capture on the viewport,
+    // so the dblclick arrives with the viewport as its target. What was
+    // double-clicked is asked of the point instead.
     function onDouble(e) {
-      if (!editable || e.target.closest('.bp-node') || e.target.closest('.bp-wire')) return;
-      rect = viewport.getBoundingClientRect();
-      var p = local(e);
-      addMachineAt(M.toWorld(view, U, p[0], p[1]));
+      if (!editable) return;
+      var t = document.elementFromPoint(e.clientX, e.clientY);
+      if (!t || !viewport.contains(t) || t.closest('.bp-wire')) return;
+      var nodeEl = t.closest('.bp-node');
+      if (!nodeEl) {
+        rect = viewport.getBoundingClientRect();
+        var p = local(e);
+        addMachineAt(M.toWorld(view, U, p[0], p[1]));
+        return;
+      }
+      // A machine: never a new one on top of it. Open the field for the part
+      // that was double-clicked.
+      e.preventDefault();
+      var name = nodeEl.dataset.node;
+      if (!doc.graphs[G].nodes[name] || !insp) return;
+      if (primary !== name || sel.size !== 1) selectOnly(name);
+      var portEl = t.closest('.bp-port');
+      var hit = { part: 'name' };
+      if (portEl && t.closest('.bp-port__name')) hit = { part: 'port-name', side: portEl.dataset.side, port: portEl.dataset.port };
+      else if (portEl && t.closest('.bp-port__type')) hit = { part: 'port-type', side: portEl.dataset.side, port: portEl.dataset.port };
+      else if (t.closest('.bp-node__note')) hit = { part: 'note' };
+      insp.focusField(name, hit);
     }
 
     // ── Keyboard ─────────────────────────────────────────────────────────────
@@ -554,6 +598,7 @@
 
       if (k === 'Escape') {
         if (drag && drag.mode === 'wire') { endDrag(null, true); announce('Wire cancelled.'); }
+        else if (drag && drag.mode === 'port') endDrag(null, true);
         else if (kbWire) cancelKeyboardWire();
         else if (sel.size || selWire !== null || focusPort) { clearSelection(); viewport.focus({ preventScroll: true }); }
         else { var first = rootEl.querySelector('.bp-toolbar button'); if (first) first.focus(); }
