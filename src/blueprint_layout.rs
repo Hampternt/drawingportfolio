@@ -399,22 +399,26 @@ fn sweep(
     }
 }
 
+/// One end of a wire, for counting crossings: its node's place in the column,
+/// then the port's height on the node.
+type End = (usize, f64);
+
 /// The crossings between neighbouring columns, by the wires that join them.
 /// Two wires cross when their ends come in opposite orders, ports included.
 /// Counted as inversions with a merge sort, so a big plan stays cheap.
 fn crossings(columns: &[Vec<usize>], layer: &[usize], dag: &[Edge], rank: &[usize]) -> u64 {
-    let mut by_gap: Vec<Vec<((usize, f64), (usize, f64))>> = vec![Vec::new(); columns.len()];
+    let mut by_gap: Vec<Vec<(End, End)>> = vec![Vec::new(); columns.len()];
     for e in dag {
         if layer[e.to] == layer[e.from] + 1 {
             by_gap[layer[e.from]].push(((rank[e.from], e.from_off), (rank[e.to], e.to_off)));
         }
     }
-    let cmp = |a: &(usize, f64), b: &(usize, f64)| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1));
+    let cmp = |a: &End, b: &End| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1));
     by_gap
         .into_iter()
         .map(|mut wires| {
             wires.sort_by(|a, b| cmp(&a.0, &b.0).then(cmp(&a.1, &b.1)));
-            let mut ends: Vec<(usize, f64)> = wires.into_iter().map(|w| w.1).collect();
+            let mut ends: Vec<End> = wires.into_iter().map(|w| w.1).collect();
             inversions(&mut ends, &cmp)
         })
         .sum()

@@ -1,6 +1,6 @@
 # Blueprints part 3 — S7–S9: auto-arrange, AI placement, groups
 
-**Status:** approved 2026-12-13 (owner's go, with the "taken as recommended" items below); S7 building. Tracking: epic #42, with sub-issues for S7, S8 and S9; milestone "Blueprints part 3 (S7–S9)".
+**Status:** approved 2026-12-13 (owner's go, with the "taken as recommended" items below). S7 built 2026-12-14 on `kepler/43-feat/research-task-approach`, PR into `dev`, waiting for the owner's walkthrough (steps 1, 3 and 6 below). S8 and S9 not started. Tracking: epic #42, with sub-issues for S7, S8 and S9; milestone "Blueprints part 3 (S7–S9)".
 
 ## Goal
 
@@ -214,4 +214,92 @@ script's header), run the site, sign in as the owner, open Blueprints.
 
 ## Built
 
-(written at handover)
+### S7 — the arranger and the Arrange button (2026-12-14)
+
+**What changed**
+
+- `src/blueprint_layout.rs` (new): `arrange(doc, graph, placed)`. With
+  `placed` empty it lays the whole graph out with its top-left at the origin;
+  with positions in it, it lays out only the other nodes and puts them
+  beside the placed boxes, level with their top. That second form is S8's
+  call, and is tested now. The steps: usable wires only; cycles turned round
+  by a depth-first search in document order; longest-path layers with sinks
+  pulled to the last; eight barycentre rounds on port rows, keeping the
+  order with the fewest adjacent-layer crossings (merge-sort inversion
+  count); y by pool-adjacent-violators toward each wire's port heights, four
+  down/up rounds then one two-sided pass; unwired nodes in a grid below.
+  Gaps: 6u between layers, 2u between rows, 4u between the wired block and
+  the grid, 3u across the grid, which wraps at the wired block's width or
+  60u.
+- `src/blueprint_doc.rs`: `Side` + `port_offset` (the twin of `portAt()`),
+  `graph_positions` (a graph's usable stored positions), `split` made
+  `pub(crate)`.
+- `src/routes/blueprint.rs`: `POST /api/blueprints/{project}/{plan}/arrange
+  ?graph=<g>` (`arrange_plan`), the page's `data-arrange`, and 4 route
+  tests plus assertions in the plan-page and demo tests.
+- `static/blueprint-model.js`: `arrangeVerdict`, `applyArrange`, with their
+  node checks in `tests/js/blueprint-model.test.js`.
+- `static/blueprint-app.js`: `arrange()`, the toolbar action and the `L`
+  key. `templates/blueprint/plan.html`: the button.
+  `templates/blueprint/partials/keys.html`: the key, in edit mode only.
+- `scripts/seed-blueprints.sql`: `csv-import`, twelve made-up boxes in one
+  column, with a cycle and two unwired boxes. `src/db.rs`'s seed test now
+  expects five plans and checks each one passes the validator.
+- `CLAUDE.md` (the test list, the count, an Arrange paragraph under
+  `blueprint.rs`); `src/routes/docs.rs` (1533 tests, measured 2026-12-14).
+
+**Full gate** (`./scripts/verify.sh`, after the last code change):
+
+```
+=== cargo fmt --check
+=== cargo clippy
+=== cargo test
+test result: ok. 559 passed; 0 failed   (drawingportfolio)
+test result: ok. 2 passed; 0 failed     (tests/json_input.rs)
+test result: ok. 8 passed; 0 failed     (tests/static_assets.rs)
+test result: ok. 709 passed; 0 failed   (drinkinggame unit)
+test result: ok. 255 passed; 0 failed   (drinkinggame/tests/http.rs)
+=== node --check (static JS)
+=== node (the board suites)
+ok   docs/design/sorting-live/src/model.test.js — passed 265/265 checks
+ok   docs/design/sorting-live/src/board.test.js — passed 193/193 checks
+ok   tests/js/blueprint-model.test.js — 508 checks, all passed
+VERIFY OK — fmt, clippy, tests, JS syntax, board suites all clean.
+```
+
+Workspace: 1533 tests (1516 + 13 engine + 4 route). Clippy names nothing in
+the new code; it was not re-measured from a `cargo clean`.
+
+**Smoke load** (headless Chromium, a fresh worktree DB with the seed and a
+dev owner session): on `csv-import`, Arrange moved all 12 boxes and the
+tab went to rev 2. Arrange again said "Already arranged." and sent no
+save. Undo brought the column back exactly, at rev 3. With the arrange
+answer held back 1.2 s and Redo pressed meanwhile, the answer was dropped
+("The plan changed while it was being arranged…"), the tab ended "saved"
+and no banner appeared. The visitor demo has no button, and pressing `L`
+there sent nothing. The only console error was `/favicon.ico` 404ing,
+which this change did not cause.
+
+**Done differently, or worth knowing**
+
+- The route reads the plan once (a `404` for one that is not the owner's),
+  as every id route does, though it writes nothing. `?graph=` defaults to
+  the root.
+- The arranged block keeps the top-left corner the graph's boxes already
+  had, and the editor fits the view afterwards.
+- `#bp-live` is screen-reader only, so a failure also shows on the button
+  for 4 s ("Not arranged", with the reason in its title), and the button
+  reads "Arranging…" while the question is out.
+- In `csv-import`, `review` lands in the last layer: its only output closes
+  the validate ↔ review cycle, so once that wire is turned round it is a
+  sink. That is the plan's rule, and it reads acceptably.
+- **A quirk in the `tests/json_input.rs` sweep:** a statement containing
+  `safe_json::` skips the check that ends a "function returning a Value".
+  So the first reader (`into_iter` counts as one) in the function after
+  `stored_layout` gets flagged. Working around it, `graph_positions` sits
+  above `stored_layout`. The sweep itself is unchanged; fixing it is worth
+  a small issue.
+- **A pre-existing flaky test:** `blueprint_tokens::tests::
+  test_the_list_shows_scope_plans_and_use` failed once in a full run. It
+  reads the panel before the token's spawned `last_used_at` touch has
+  landed. It passes alone and in both gate runs; it is not touched here.
