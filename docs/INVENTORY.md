@@ -199,6 +199,10 @@ Tracking issue: #29.
   `dev → master` 2026-11-29:
   `docs/manifests/2026-11-28-blueprints-ai-api.md` (#31), fixes in
   `docs/manifests/2026-11-29-blueprints-review-fixes.md`.
+- 🚧 S7–S9: auto-arrange (the Arrange button, one layout engine in Rust),
+  an AI's write placed by it, groups drawn as frames — owner's go
+  2026-12-13, S7 building: `docs/manifests/2026-12-06-blueprints-auto-arrange.md`
+  (epic #42).
 
 ## Infrastructure
 
