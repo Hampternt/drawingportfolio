@@ -3,8 +3,9 @@
 **Status:** drafted
 
 Issue #38. Spec: the design doc "Blueprints visual and feedback polish"
-(https://claude.ai/artifact/GsmVb86ewSYxPuMvz4mprB), read at rev 20 on
-2026-12-13. At that rev no row's Status was set.
+(https://claude.ai/artifact/GsmVb86ewSYxPuMvz4mprB). On 2026-12-13 the owner
+agreed rows 1 and 2 and dropped row 3 (doc rev 24), and #38 was narrowed to
+those two rows.
 
 ## Goal
 
@@ -15,10 +16,14 @@ inspector instead of dropping a new machine on top of it. No new capability.
 
 ## Decisions
 
-- **In scope: design-doc rows 1 and 2.** They are the only rows with a
-  "What it should do" written down.
+- **In scope: design-doc rows 1 and 2, nothing else** (owner, 2026-12-13).
+  The issue's other surfaces (save state, counts line, announcements, error
+  and empty states, the add-machine box, the inspector) had no "What it
+  should do" in the doc; they leave #38 and get their own issue once the doc
+  specifies them. Not chosen: adding feedback rows before this build, or
+  keeping #38 open for them after it.
   - Row 1: only a port's dot (its 2.75u round target) and its name and type
-    text start a wire. The rest of the row selects and drags the machine,
+    text start a wire (owner chose this over the doc's dot-only fallback). The rest of the row selects and drags the machine,
     like the header. A dropped wire still snaps to the nearest port.
   - Row 2: a single click anywhere on a machine selects it. A double-click on
     a machine never adds one. It selects the machine and puts the cursor in
@@ -26,10 +31,11 @@ inspector instead of dropping a new machine on top of it. No new capability.
     name → that port's name field, a port's type → its type field, a note
     line → Note, anywhere else → Name. A double-click on empty grid still
     adds a machine.
-- **Out: row 3 (frames).** The row says itself that it adds capability and
-  belongs in its own issue. It gets one, not a slice of #38.
-- **A press on a port only becomes a wire once it moves** (recommended, my
-  call). Today a press and release on a port without moving goes down the
+- **Out: row 3 (frames).** It adds capability; it is now #46, and the row
+  reads Dropped in the doc (owner, 2026-12-13).
+- **A press on a port only becomes a wire once it moves; a click on a port
+  selects the machine** (owner, 2026-12-13; not chosen: the click doing
+  nothing). Today a press and release on a port without moving goes down the
   wire path, finds no target (the model skips the wire's own machine) and
   opens the add-machine box. Under row 1 that would make the first click of
   a double-click on a port name open the box, so row 2 could never reach the
@@ -55,16 +61,6 @@ inspector instead of dropping a new machine on top of it. No new capability.
   selects the field after the pending build, because the inspector builds a
   turn late (`setTimeout 0`).
 - **No server change, no migration, no new element id.**
-
-## Open question for the owner
-
-The issue promises changes to the save state, the counts line,
-announcements, error and empty states, the add-machine box and the
-inspector. The design doc lists all of those under "Feedback today" but has
-no improvement row for any of them. This plan does not invent any. Either
-add rows (they join this plan before the build starts), or narrow the issue
-and its title to rows 1 and 2, which are pointer behaviour rather than
-visual polish.
 
 ## Guidelines
 
