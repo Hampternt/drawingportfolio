@@ -270,6 +270,12 @@ VERIFY OK — fmt, clippy, tests, JS syntax, board suites all clean.
 Workspace: 1533 tests (1516 + 13 engine + 4 route). Clippy names nothing in
 the new code; it was not re-measured from a `cargo clean`.
 
+After merging `dev` (#38, port presses and double-click to edit; JS, CSS
+and templates only) the gate ran again with the same output, 1533 tests, and
+the smoke below passed unchanged on the merged editor. The two conflicts kept
+both sides: #38's Wire and Edit rows in `keys.html` with the Arrange row, and
+both entries in `docs/INVENTORY.md`.
+
 **Smoke load** (headless Chromium, a fresh worktree DB with the seed and a
 dev owner session): on `csv-import`, Arrange moved all 12 boxes and the
 tab went to rev 2. Arrange again said "Already arranged." and sent no
