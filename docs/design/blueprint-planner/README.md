@@ -76,7 +76,8 @@ Factorio's ghosts and blueprint books each contribute a pattern below.
   the boxes. The server places what an AI adds with the same layout engine as
   the editor's **Arrange** button (`src/blueprint_layout.rs`, #42): a graph
   written from scratch is arranged whole, new nodes in an arranged graph go in
-  a block beside it, and a box already placed never moves.
+  a block beside it or under their group's frame, and a box already placed
+  never moves.
 - **A node may carry a `group`** (`"group": "now"`), free text. Each group is
   drawn as a labelled frame round its members, worked out on the canvas and
   never stored, and Arrange sets the groups side by side in first-seen order

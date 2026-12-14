@@ -31,8 +31,14 @@ from this file on 2026-08-12; `git log docs/WORKTREES.md` recovers them.
   Kepler worktree
   `~/kepler/drawingportfolio-43-feat-research-task-approach-bd71b17d`;
   merges → `dev`) — **LANDED** in `dev` 2026-12-14 (#48) on the owner's go;
-  `dev → master` is the release. S8 and S9 get branches of their own.
+  `dev → master` is the release.
   Plan: `docs/manifests/2026-12-06-blueprints-auto-arrange.md`.
+- **Blueprints S8 + S9, AI placement and groups**
+  (`kepler/42-feat/auto-arrange-graph-boxes`, Kepler worktree
+  `~/kepler/drawingportfolio-42-feat-auto-arrange-graph-boxes-bd71b17d`;
+  merges → `dev`) — built on dev's S7, awaiting the owner's test. One branch
+  for both slices (the owner's go, 2026-12-13); the sub-issue worktrees for
+  #43–#45 are not used. Same plan.
 - **Blueprints #38, port presses and machine double-click**
   (`kepler/38-feat/blueprint-presses-double-click`, Kepler worktree
   `~/kepler/drawingportfolio-38-feat-blueprint-presses-double-click-bd71b17d`;

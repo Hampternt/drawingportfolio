@@ -2341,7 +2341,7 @@ mod tests {
         let layout = answer["layout"].as_object().unwrap();
         let mut keys: Vec<&String> = layout.keys().collect();
         keys.sort();
-        let mut want = vec![format!("main/{a}"), format!("main/{b}")];
+        let mut want = [format!("main/{a}"), format!("main/{b}")];
         want.sort();
         assert_eq!(keys, want.iter().collect::<Vec<_>>());
         // Right of every box that was not chosen.
