@@ -73,7 +73,14 @@ Factorio's ghosts and blueprint books each contribute a pattern below.
   graph it opens into. There is no recursive nesting in the JSON.
 - **Layout is kept apart from meaning.** Positions are in grid units, which
   gives the factory snap. The AI export omits them, so an AI edit cannot shuffle
-  the boxes.
+  the boxes. The server places what an AI adds with the same layout engine as
+  the editor's **Arrange** button (`src/blueprint_layout.rs`, #42): a graph
+  written from scratch is arranged whole, new nodes in an arranged graph go in
+  a block beside it, and a box already placed never moves.
+- **A node may carry a `group`** (`"group": "now"`), free text. Each group is
+  drawn as a labelled frame round its members, worked out on the canvas and
+  never stored, and Arrange sets the groups side by side in first-seen order
+  (decided 2026-12-06).
 - **Dangling wires stay in the file and are counted**, never dropped.
 - **A type mismatch is a highlight, not an error.** Fan-in is allowed: planning
   has no runtime that would need to pick one value.

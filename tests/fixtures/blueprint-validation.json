@@ -1167,6 +1167,115 @@
    "name": "the key serde_json reserves, in a field nobody reads",
    "ok": false,
    "text": "{\"v\":1,\"root\":\"main\",\"graphs\":{\"main\":{\"nodes\":{},\"wires\":[]}},\"x\":{\"$serde_json::private::RawValue\":\"1\"}}"
+  },
+  {
+   "name": "a group is text",
+   "ok": true,
+   "doc": {
+    "v": 1,
+    "root": "main",
+    "graphs": {
+     "main": {
+      "nodes": {
+       "a": {
+        "kind": "machine",
+        "group": "now"
+       }
+      },
+      "wires": []
+     }
+    }
+   },
+   "summary": {
+    "nodes": 1,
+    "wires": 0,
+    "dangling": 0,
+    "mismatch": 0
+   }
+  },
+  {
+   "name": "an empty group is no group, and allowed",
+   "ok": true,
+   "doc": {
+    "v": 1,
+    "root": "main",
+    "graphs": {
+     "main": {
+      "nodes": {
+       "a": {
+        "kind": "machine",
+        "group": ""
+       }
+      },
+      "wires": []
+     }
+    }
+   },
+   "summary": {
+    "nodes": 1,
+    "wires": 0,
+    "dangling": 0,
+    "mismatch": 0
+   }
+  },
+  {
+   "name": "a group that is a number is refused",
+   "ok": false,
+   "doc": {
+    "v": 1,
+    "root": "main",
+    "graphs": {
+     "main": {
+      "nodes": {
+       "a": {
+        "kind": "machine",
+        "group": 3
+       }
+      },
+      "wires": []
+     }
+    }
+   }
+  },
+  {
+   "name": "a group that is null is refused, as a null note is",
+   "ok": false,
+   "doc": {
+    "v": 1,
+    "root": "main",
+    "graphs": {
+     "main": {
+      "nodes": {
+       "a": {
+        "kind": "machine",
+        "group": null
+       }
+      },
+      "wires": []
+     }
+    }
+   }
+  },
+  {
+   "name": "a group that is a list is refused",
+   "ok": false,
+   "doc": {
+    "v": 1,
+    "root": "main",
+    "graphs": {
+     "main": {
+      "nodes": {
+       "a": {
+        "kind": "machine",
+        "group": [
+         "now"
+        ]
+       }
+      },
+      "wires": []
+     }
+    }
+   }
   }
  ]
 }

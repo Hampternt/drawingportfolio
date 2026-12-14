@@ -778,6 +778,10 @@ async fn revert_plan(
 #[derive(Deserialize)]
 struct ArrangeQuery {
     graph: Option<String>,
+    /// The selection, as node names joined by commas (a name holds no comma,
+    /// [`blueprint_doc::is_name`]). Absent, empty, or naming every node: the
+    /// whole graph.
+    nodes: Option<String>,
 }
 
 /// The arrange route's answer. Serialized straight from the `IndexMap`, so
@@ -789,11 +793,14 @@ struct Arranged {
     layout: indexmap::IndexMap<String, [i64; 2]>,
 }
 
-/// `POST /api/blueprints/{project}/{plan}/arrange?graph=<g>`: the editor's
-/// **Arrange** button. The body is the editor's current document; the answer
-/// is graph `g`'s positions laid out by its wires ([`blueprint_layout`]),
-/// `{ "graph": g, "layout": { "g/name": [x, y] } }`, keyed as the document's
-/// own `layout` is so the editor applies it with a plain assign.
+/// `POST /api/blueprints/{project}/{plan}/arrange?graph=<g>&nodes=<a,b>`: the
+/// editor's **Arrange** button. The body is the editor's current document;
+/// the answer is graph `g`'s positions laid out by its wires and groups
+/// ([`blueprint_layout`]), `{ "graph": g, "layout": { "g/name": [x, y] } }`,
+/// keyed as the document's own `layout` is so the editor applies it with a
+/// plain assign. With `nodes` (the selection) only those are laid out, as one
+/// block beside the rest, which stays put; a name the graph does not have is
+/// a `400`.
 ///
 /// It computes and writes nothing: no rev moves, no revision is written, and
 /// there is no `If-Match`. The editor applies the answer as one edit, and its
@@ -846,18 +853,40 @@ async fn arrange_plan(
             vec![format!("the plan has no graph \"{graph}\"")],
         );
     }
+    let chosen: Vec<String> = query
+        .nodes
+        .as_deref()
+        .unwrap_or("")
+        .split(',')
+        .filter(|n| !n.is_empty())
+        .map(str::to_string)
+        .collect();
+    let nodes = &doc.graphs[&graph].nodes;
+    if let Some(stray) = chosen.iter().find(|n| !nodes.contains_key(n.as_str())) {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            vec![format!("graph \"{graph}\" has no node \"{stray}\"")],
+        );
+    }
     let laid_out = tokio::task::spawn_blocking(move || {
         let current = blueprint_doc::graph_positions(&text, &graph, &doc);
-        let left = current.values().map(|p| p.0).fold(f64::INFINITY, f64::min);
-        let top = current.values().map(|p| p.1).fold(f64::INFINITY, f64::min);
-        let (ax, ay) = if current.is_empty() {
-            (0, 0)
+        let chosen: std::collections::HashSet<&str> = chosen.iter().map(String::as_str).collect();
+        let all = &doc.graphs[&graph].nodes;
+        let arranged = if chosen.is_empty() || chosen.len() == all.len() {
+            blueprint_layout::arrange_whole(&doc, &graph, &current)
         } else {
-            (left.floor() as i64, top.floor() as i64)
+            // Everything not chosen stays where the canvas draws it: its
+            // position, or the origin for a node that has none.
+            let rest: indexmap::IndexMap<String, (f64, f64)> = all
+                .keys()
+                .filter(|n| !chosen.contains(n.as_str()))
+                .map(|n| (n.clone(), current.get(n).copied().unwrap_or((0.0, 0.0))))
+                .collect();
+            blueprint_layout::arrange(&doc, &graph, &rest)
         };
-        let layout = blueprint_layout::arrange(&doc, &graph, &indexmap::IndexMap::new())
+        let layout = arranged
             .into_iter()
-            .map(|(name, (x, y))| (format!("{graph}/{name}"), [x + ax, y + ay]))
+            .map(|(name, (x, y))| (format!("{graph}/{name}"), [x, y]))
             .collect();
         Arranged { graph, layout }
     })
@@ -2288,6 +2317,67 @@ mod tests {
             .unwrap()
             .keys()
             .all(|k| k.starts_with("db/")));
+        assert_eq!(untouched(&w).await, before, "nothing was written");
+    }
+
+    /// With a selection, only the selected nodes come back, as one block
+    /// right of every other box; the rest stays put. A name the graph does not
+    /// have is a 400, and naming every node is the whole graph.
+    #[tokio::test]
+    async fn test_arrange_with_a_selection_answers_only_the_selection_beside_the_rest() {
+        let w = world().await;
+        let before = untouched(&w).await;
+        let uri = format!("/api/blueprints/{}/{}/arrange", w.pid, w.plid);
+        let doc = blueprint_doc::parse(DEMO_PLAN).unwrap();
+        let names: Vec<&String> = doc.graphs["main"].nodes.keys().collect();
+        let (a, b) = (names[0].as_str(), names[1].as_str());
+        let (status, _, body) = send(
+            &w.app,
+            arrange_req(&format!("{uri}?nodes={a},{b}"), Some(OWNER), DEMO_PLAN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let answer = json(&body);
+        let layout = answer["layout"].as_object().unwrap();
+        let mut keys: Vec<&String> = layout.keys().collect();
+        keys.sort();
+        let mut want = vec![format!("main/{a}"), format!("main/{b}")];
+        want.sort();
+        assert_eq!(keys, want.iter().collect::<Vec<_>>());
+        // Right of every box that was not chosen.
+        let current = blueprint_doc::graph_positions(DEMO_PLAN, "main", &doc);
+        let reach = current
+            .iter()
+            .filter(|(n, _)| n.as_str() != a && n.as_str() != b)
+            .map(|(n, p)| p.0 + blueprint_doc::node_size(n, &doc.graphs["main"].nodes[n], &doc).0)
+            .fold(f64::MIN, f64::max);
+        for (k, p) in layout {
+            assert!(
+                p[0].as_f64().unwrap() >= reach,
+                "{k} at {p} is not right of the rest"
+            );
+        }
+        // A stray name.
+        let (status, _, body) = send(
+            &w.app,
+            arrange_req(&format!("{uri}?nodes={a},nope"), Some(OWNER), DEMO_PLAN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body.contains(r#"has no node \"nope\""#), "{body}");
+        // Every node named: the whole graph, as with none.
+        let every = names
+            .iter()
+            .map(|n| n.as_str())
+            .collect::<Vec<_>>()
+            .join(",");
+        let (_, _, whole) = send(&w.app, arrange_req(&uri, Some(OWNER), DEMO_PLAN)).await;
+        let (_, _, all) = send(
+            &w.app,
+            arrange_req(&format!("{uri}?nodes={every}"), Some(OWNER), DEMO_PLAN),
+        )
+        .await;
+        assert_eq!(all, whole);
         assert_eq!(untouched(&w).await, before, "nothing was written");
     }
 

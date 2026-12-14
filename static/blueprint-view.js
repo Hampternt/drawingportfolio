@@ -7,6 +7,12 @@
 // is a grid unit too. Nothing here converts to pixels: the transform does.
 //
 // A drag redraws only the moved nodes and the wires that touch them.
+//
+// Groups are drawn as frames behind everything else (.bp-frames), worked out
+// from the members' boxes on every redraw and move (M.frames), never stored.
+// glide() moves boxes from where they were to where the layout now says,
+// over a few frames, without touching the document: it moves the view's own
+// copy of each box (geo), so nothing half-way can reach a save or an undo.
 (function (root) {
   'use strict';
 
@@ -44,6 +50,10 @@
     var nodeLayer = stage.querySelector('.bp-nodes');
     var ghostSvg = stage.querySelector('.bp-ghost');
     var box = viewport.querySelector('.bp-box');
+    // Older pages (a cached template) have no frame layer: no frames then.
+    var frameLayer = stage.querySelector('.bp-frames');
+    var frameEls = new Map();
+    var gliding = null;  // { names, to, frame }
 
     var doc = null, g = 'main', geo = {};
     var nodeEls = {}, stackEls = {}, portEls = {}, wires = [], byNode = {};
@@ -148,10 +158,35 @@
       if (rec.tag && gm.label) place(rec.tag, gm.label[0], gm.label[1]);
     }
 
+    // ── Frames ───────────────────────────────────────────────────────────────
+    // One element per group, kept between redraws and moved in place.
+    function drawFrames() {
+      if (!frameLayer) return;
+      var seen = new Set();
+      M.frames(geo).forEach(function (f) {
+        var e = frameEls.get(f.group);
+        if (!e) {
+          e = el('div', 'bp-frame');
+          e.setAttribute('aria-hidden', 'true');
+          e.appendChild(el('span', 'bp-frame__label', f.group));
+          frameEls.set(f.group, e);
+          frameLayer.appendChild(e);
+        }
+        seen.add(f.group);
+        place(e, f.x, f.y);
+        e.style.width = f.w + 'rem';
+        e.style.height = f.h + 'rem';
+      });
+      frameEls.forEach(function (e, g) {
+        if (!seen.has(g)) { e.remove(); frameEls.delete(g); }
+      });
+    }
+
     // ── Whole redraw ─────────────────────────────────────────────────────────
     // Any change to what a plan *is* (a node, a port, a wire) redraws it all.
     // Moving only redraws what moved: see moved().
     function render(nextDoc, nextG) {
+      stopGlide(false);
       doc = nextDoc;
       g = nextG;
       geo = M.geometry(doc, g);
@@ -196,14 +231,16 @@
 
       wireSvg.replaceChildren(wireFrag);
       nodeLayer.replaceChildren(nodeFrag, tagFrag);
+      if (frameLayer) { frameLayer.replaceChildren(); frameEls = new Map(); }
+      drawFrames();
     }
 
-    // Redraw the named nodes at their layout positions, and every wire that
-    // touches one of them, once each.
-    function moved(names) {
+    // Puts each named node where `at(name)` says, redraws every wire that
+    // touches one of them once, and the frames.
+    function placeAll(names, at) {
       var seen = new Set();
       names.forEach(function (name) {
-        var q = geo[name], pos = doc.layout[M.layoutKey(g, name)];
+        var q = geo[name], pos = at(name);
         if (!q || !pos) return;
         q.x = pos[0]; q.y = pos[1];
         place(nodeEls[name], q.x, q.y);
@@ -214,6 +251,53 @@
           drawWire(rec);
         });
       });
+      drawFrames();
+    }
+
+    // Redraw the named nodes at their layout positions.
+    function moved(names) {
+      stopGlide(true);
+      placeAll(names, function (name) { return doc.layout[M.layoutKey(g, name)]; });
+    }
+
+    // ── Glide ────────────────────────────────────────────────────────────────
+    // `from` is { name: [x, y] }, where the boxes were before the redraw that
+    // just put them at the layout's positions. Each box that moved glides
+    // from there over `ms`, easing out. `done` runs once it has arrived.
+    function glide(from, ms, done) {
+      stopGlide(true);
+      var names = Object.keys(from).filter(function (name) {
+        var q = geo[name];
+        return q && nodeEls[name] && (q.x !== from[name][0] || q.y !== from[name][1]);
+      });
+      if (!names.length || !(ms > 0)) { if (done) done(); return; }
+      var to = {};
+      names.forEach(function (name) { to[name] = [geo[name].x, geo[name].y]; });
+      var t0 = performance.now();
+      gliding = { names: names, to: to, frame: 0, done: done };
+      function step(now) {
+        var t = Math.min(1, Math.max(0, (now - t0) / ms)), e = 1 - Math.pow(1 - t, 3);
+        placeAll(names, function (name) {
+          var a = from[name], b = to[name];
+          return [a[0] + (b[0] - a[0]) * e, a[1] + (b[1] - a[1]) * e];
+        });
+        if (t < 1) { gliding.frame = requestAnimationFrame(step); return; }
+        gliding = null;
+        if (done) done();
+      }
+      // At t = 0 now, before the browser paints the boxes at their ends.
+      step(t0);
+    }
+
+    // Stops a glide. `snap` puts every gliding box at its end, for a stop
+    // that keeps the same drawing (a drag starting); a whole redraw needs
+    // neither.
+    function stopGlide(snap) {
+      if (!gliding) return;
+      var gl = gliding;
+      gliding = null;
+      cancelAnimationFrame(gl.frame);
+      if (snap) placeAll(gl.names, function (name) { return gl.to[name]; });
     }
 
     function setView(view, unitPx) {
@@ -261,6 +345,8 @@
     return {
       render: render,
       moved: moved,
+      glide: glide,
+      stopGlide: function () { stopGlide(true); },
       setView: setView,
       setSelection: setSelection,
       mark: mark,
