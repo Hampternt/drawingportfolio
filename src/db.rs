@@ -6870,7 +6870,7 @@ mod tests {
                 .await
                 .unwrap();
             let plans = list_blueprint_plans(&pool, OWNER).await;
-            assert_eq!(plans.len(), 5, "run {run}");
+            assert_eq!(plans.len(), 6, "run {run}");
             for plan in &plans {
                 let stored = get_blueprint_plan(&pool, plan.project_id, plan.id, OWNER)
                     .await
@@ -6888,11 +6888,27 @@ mod tests {
                 .fetch_one(&pool)
                 .await
                 .unwrap();
-            assert_eq!(total, 5, "the first run's revisions went with its plans");
+            assert_eq!(total, 6, "the first run's revisions went with its plans");
             let flow = plans.iter().find(|p| p.name == "request-flow").unwrap();
             let revs = list_blueprint_revisions(&pool, flow.project_id, flow.id, OWNER).await;
             let s = revs[0].summary;
             assert_eq!((s.nodes, s.wires, s.dangling, s.mismatch), (11, 14, 1, 1));
+            // The four-group plan: thirty machines, their groups first seen
+            // in the order the frames stand side by side.
+            let loader = plans.iter().find(|p| p.name == "plugin-loader").unwrap();
+            let stored = get_blueprint_plan(&pool, loader.project_id, loader.id, OWNER)
+                .await
+                .unwrap();
+            let doc = crate::blueprint_doc::parse(&stored.payload).unwrap();
+            let mut groups: Vec<&str> = Vec::new();
+            for node in doc.graphs["main"].nodes.values() {
+                let g = node.group().expect("every machine has a group");
+                if !groups.contains(&g) {
+                    groups.push(g);
+                }
+            }
+            assert_eq!(doc.graphs["main"].nodes.len(), 30);
+            assert_eq!(groups, ["now", "new", "walk", "decisions"]);
         }
     }
 

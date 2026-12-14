@@ -1,5 +1,5 @@
 // Blueprints: the editor's side of the page. The inspector beside the canvas
-// (name, ports, type labels, status, note) and the add-node box a wire dropped
+// (name, ports, type labels, status, group, note) and the add-node box a wire dropped
 // on empty grid opens. Edit mode only.
 //
 // Neither touches the document itself. Every change goes through api.edit(fn)
@@ -163,7 +163,7 @@
       box.replaceChildren();
       var n = current && nodes()[current];
       if (!n) {
-        box.appendChild(el('p', 'bp-inspector__none', 'Select a machine on the canvas to edit its name, ports, status and note.'));
+        box.appendChild(el('p', 'bp-inspector__none', 'Select a machine on the canvas to edit its name, ports, status, group and note.'));
         return;
       }
       var name = current;
@@ -228,6 +228,25 @@
       });
       statusRow.appendChild(seg);
       form.appendChild(statusRow);
+
+      // The group names the frame the machine is drawn in. Empty is none.
+      var groupRow = el('div', 'bp-insp__row');
+      groupRow.appendChild(label('Group', 'bp-insp-group'));
+      var gi = field('group', 'input', 'bp-insp__input');
+      gi.id = 'bp-insp-group';
+      gi.value = n.group || '';
+      gi.spellcheck = false;
+      gi.autocomplete = 'off';
+      gi.placeholder = 'none';
+      gi.addEventListener('change', function () {
+        var to = gi.value.trim();
+        if (to === (n.group || '')) return;
+        var err = commit(function (d) { return M.setGroup(d, api.graph(), name, to); });
+        if (!err) api.announce(to ? name + ' is in group ' + to + '. Arrange puts it in that frame.' : name + ' is in no group.');
+      });
+      groupRow.appendChild(gi);
+      groupRow.appendChild(el('p', 'bp-insp__hint', 'Machines of one group are drawn in a labelled frame; Arrange sets the groups side by side.'));
+      form.appendChild(groupRow);
 
       portGroup(form, n, 'out', checks);
       portGroup(form, n, 'in', checks);
