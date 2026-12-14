@@ -498,5 +498,40 @@ function canvasMeasure(name, n, doc) {
   eq(M.portColor('Vec<Row>'), M.portColor(' vec<row> '), 'colours still fold case and spaces');
 }
 
+// ── Arrange: when an answer may land, and how ─────────────────────────────
+{
+  const idle = { editable: true, paused: false, reverting: false, gone: false };
+  const but = (o) => Object.assign({}, idle, o);
+  const text = JSON.stringify(DEMO);
+  ok(M.arrangeVerdict(idle, text, text), 'an answer for the document as it still is applies');
+  ok(!M.arrangeVerdict(idle, text, text + ' '), 'one for a document edited meanwhile is dropped');
+  ok(!M.arrangeVerdict(but({ paused: true }), text, text), 'nothing lands once the banner is up');
+  ok(!M.arrangeVerdict(but({ editable: false }), text, text), 'nor on a tab that does not edit');
+  ok(!M.arrangeVerdict(but({ reverting: true }), text, text), 'nor while a revert is out');
+  ok(!M.arrangeVerdict(but({ gone: true }), text, text), 'nor after teardown');
+  ok(!M.arrangeVerdict(idle, undefined, undefined), 'and an answer to no question is dropped');
+
+  const doc = JSON.parse(text);
+  const names = Object.keys(doc.graphs.main.nodes);
+  const layout = {};
+  names.forEach((n, i) => { layout['main/' + n] = [i * 20, 0]; });
+  layout['main/ghost'] = [1, 1];
+  layout['db/' + Object.keys(doc.graphs.db.nodes)[0]] = [2, 2];
+  layout['main/constructor'] = [3, 3];
+  layout['main/' + names[0]] = [0, 0];
+  const before = JSON.stringify(doc.layout);
+  const changed = M.applyArrange(doc, 'main', layout);
+  ok(changed > 0 && changed <= names.length, 'it counts the positions it changed: ' + changed);
+  names.forEach((n, i) => eq(doc.layout['main/' + n], i === 0 ? [0, 0] : [i * 20, 0], 'main/' + n + ' takes its new place'));
+  ok(!('main/ghost' in doc.layout), 'a node the graph does not have gets no position');
+  ok(!('main/constructor' in doc.layout) || JSON.parse(before)['main/constructor'], 'nor does a name every object answers to');
+  eq(Object.keys(doc.layout).filter((k) => k.startsWith('db/')).map((k) => doc.layout[k]),
+    Object.keys(JSON.parse(before)).filter((k) => k.startsWith('db/')).map((k) => JSON.parse(before)[k]),
+    'another graph\'s positions are untouched');
+  eq(M.applyArrange(doc, 'main', layout), 0, 'the same answer again changes nothing');
+  eq(M.applyArrange(doc, 'main', { ['main/' + names[1]]: [1, 'x'] }), 0, 'a position that is not two numbers is not taken');
+  eq(M.applyArrange(doc, 'nope', layout), 0, 'an unknown graph takes nothing');
+}
+
 console.log((fails ? fails + ' FAILED, ' : '') + checks + ' checks' + (fails ? '' : ', all passed'));
 process.exitCode = fails ? 1 : 0;

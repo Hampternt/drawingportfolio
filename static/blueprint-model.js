@@ -713,6 +713,36 @@
     return s.dirty ? 'lost' : 'clean';
   }
 
+  // ── Arrange ────────────────────────────────────────────────────────────────
+  // The Arrange button posts the document and gets positions back, which it
+  // applies as one edit. The question writes nothing, so the tab's own save
+  // may land, and move the rev, while it is out: what makes an answer stale
+  // is the document changing, not the rev. `s` is the tab's state when the
+  // answer arrives; `sent` and `now` are the document's text then and now.
+  function arrangeVerdict(s, sent, now) {
+    if (s.gone || s.paused || !s.editable || s.reverting) return false;
+    return typeof sent === 'string' && sent === now;
+  }
+
+  // Writes an arrange answer's positions into `doc.layout`. Only a key of a
+  // node graph `g` still has, holding two finite numbers, is taken. Answers
+  // how many positions it changed: 0 means the graph was already arranged.
+  function applyArrange(doc, g, layout) {
+    var graph = doc.graphs[g], changed = 0;
+    if (!graph || !layout || typeof layout !== 'object') return 0;
+    if (!doc.layout) doc.layout = {};
+    Object.keys(layout).forEach(function (k) {
+      var p = layout[k], name = k.slice(g.length + 1);
+      if (k.slice(0, g.length + 1) !== g + '/') return;
+      if (!Object.prototype.hasOwnProperty.call(graph.nodes, name)) return;
+      if (!Array.isArray(p) || p.length !== 2 || !p.every(function (x) { return typeof x === 'number' && isFinite(x); })) return;
+      var old = doc.layout[k];
+      if (!old || old[0] !== p[0] || old[1] !== p[1]) changed++;
+      doc.layout[k] = [p[0], p[1]];
+    });
+    return changed;
+  }
+
   // ── A load test ────────────────────────────────────────────────────────────
   // A deterministic plan of `count` machines and `wireCount` wires on a grid,
   // for the spike's "drags smoothly" check. Every machine has two outputs and
@@ -769,6 +799,7 @@
     readingOrder: readingOrder, nearestInDirection: nearestInDirection, portList: portList,
     clone: clone, moveNodes: moveNodes, addNode: addNode, addWiredNode: addWiredNode, removeNodes: removeNodes, removeWire: removeWire,
     connect: connect, stressDoc: stressDoc, mayPoll: mayPoll, pollVerdict: pollVerdict,
+    arrangeVerdict: arrangeVerdict, applyArrange: applyArrange,
   };
 
   if (typeof module !== 'undefined' && module.exports) module.exports = api;

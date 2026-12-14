@@ -6870,8 +6870,16 @@ mod tests {
                 .await
                 .unwrap();
             let plans = list_blueprint_plans(&pool, OWNER).await;
-            assert_eq!(plans.len(), 4, "run {run}");
+            assert_eq!(plans.len(), 5, "run {run}");
             for plan in &plans {
+                let stored = get_blueprint_plan(&pool, plan.project_id, plan.id, OWNER)
+                    .await
+                    .unwrap();
+                assert!(
+                    crate::blueprint_doc::parse(&stored.payload).is_ok(),
+                    "{} is a plan the editor can save",
+                    plan.name
+                );
                 let revs = list_blueprint_revisions(&pool, plan.project_id, plan.id, OWNER).await;
                 assert_eq!(revs.len(), 1, "{} on run {run}", plan.name);
                 assert_eq!((revs[0].rev, plan.rev), (1, 1), "{}", plan.name);
@@ -6880,7 +6888,7 @@ mod tests {
                 .fetch_one(&pool)
                 .await
                 .unwrap();
-            assert_eq!(total, 4, "the first run's revisions went with its plans");
+            assert_eq!(total, 5, "the first run's revisions went with its plans");
             let flow = plans.iter().find(|p| p.name == "request-flow").unwrap();
             let revs = list_blueprint_revisions(&pool, flow.project_id, flow.id, OWNER).await;
             let s = revs[0].summary;

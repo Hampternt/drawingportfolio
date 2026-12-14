@@ -83,7 +83,7 @@ pub fn is_slug(s: &str) -> bool {
 }
 
 /// Splits a wire end at its first `.`.
-fn split(r: &str) -> (&str, &str) {
+pub(crate) fn split(r: &str) -> (&str, &str) {
     r.split_once('.').unwrap_or((r, ""))
 }
 
@@ -850,6 +850,27 @@ pub fn node_size(name: &str, n: &Node, doc: &Doc) -> (f64, f64) {
     (w, ceil_u(raw))
 }
 
+/// Which side of a node a port is on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    In,
+    Out,
+}
+
+/// How far below its node's top edge, in u, a port's dot sits, as `portAt()`
+/// in `static/blueprint-model.js` puts it: the outputs are the first rows and
+/// the inputs follow. `None` if the node has no such port.
+///
+/// The arranger uses it to line a wire's two ends up. Nothing overlaps if it
+/// drifts from the canvas, so unlike [`node_size`] it has no fixture.
+pub fn port_offset(n: &Node, side: Side, port: &str) -> Option<f64> {
+    let row = match side {
+        Side::Out => n.out.get_index_of(port)?,
+        Side::In => n.out.len() + n.ins.get_index_of(port)?,
+    };
+    Some(BORDER + HEAD + PAD + row as f64 * ROW + ROW / 2.0)
+}
+
 // ── An AI's write: the layout stays the server's ────────────────────────────
 //
 // An AI never sees `layout` (the export leaves it out), so it cannot send a
@@ -926,6 +947,25 @@ pub struct Merged {
     pub placed: Vec<String>,
     /// How many stored positions belonged to nodes that are gone.
     pub dropped: usize,
+}
+
+/// The usable stored positions ([`usable_position`]) of graph `g`'s nodes in a
+/// plan's text, by node name, in the layout's order. A position whose node is
+/// not in `doc`, or that cannot be built on, is left out.
+pub fn graph_positions(text: &str, g: &str, doc: &Doc) -> IndexMap<String, (f64, f64)> {
+    let Some(graph) = doc.graphs.get(g) else {
+        return IndexMap::new();
+    };
+    stored_layout(text)
+        .into_iter()
+        .filter_map(|(key, pos)| {
+            let (kg, name) = key.split_once('/')?;
+            if kg != g || !graph.nodes.contains_key(name) {
+                return None;
+            }
+            Some((name.to_string(), usable_position(pos.get())?))
+        })
+        .collect()
 }
 
 /// The stored `layout`, each position kept as the text it was stored as.
