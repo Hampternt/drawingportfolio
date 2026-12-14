@@ -27,6 +27,12 @@ from this file on 2026-08-12; `git log docs/WORKTREES.md` recovers them.
 
 ## Streams
 
+- **Blueprints S7, the arranger** (`kepler/43-feat/research-task-approach`,
+  Kepler worktree
+  `~/kepler/drawingportfolio-43-feat-research-task-approach-bd71b17d`;
+  merges → `dev`) — **LANDED** in `dev` 2026-12-14 (#48) on the owner's go;
+  `dev → master` is the release. S8 and S9 get branches of their own.
+  Plan: `docs/manifests/2026-12-06-blueprints-auto-arrange.md`.
 - **Blueprints #38, port presses and machine double-click**
   (`kepler/38-feat/blueprint-presses-double-click`, Kepler worktree
   `~/kepler/drawingportfolio-38-feat-blueprint-presses-double-click-bd71b17d`;
