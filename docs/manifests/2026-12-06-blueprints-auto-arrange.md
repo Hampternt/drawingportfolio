@@ -1,6 +1,6 @@
 # Blueprints part 3 — S7–S9: auto-arrange, AI placement, groups
 
-**Status:** approved 2026-12-13 (owner's go, with the "taken as recommended" items below). S7 merged to `dev` 2026-12-14 on the owner's go (#48, from `kepler/43-feat/research-task-approach`). S8 and S9 built 2026-12-14 on `kepler/42-feat/auto-arrange-graph-boxes`, on dev's S7, awaiting the owner's test. Tracking: epic #42, with sub-issues for S7, S8 and S9; milestone "Blueprints part 3 (S7–S9)".
+**Status:** approved 2026-12-13 (owner's go, with the "taken as recommended" items below). S7 merged to `dev` 2026-12-14 on the owner's go (#48, from `kepler/43-feat/research-task-approach`). S8 and S9 built 2026-12-14 on `kepler/42-feat/auto-arrange-graph-boxes`, on dev's S7, and merged to `dev` 2026-12-14 on the owner's go (#49). Tracking: epic #42, with sub-issues for S7, S8 and S9; milestone "Blueprints part 3 (S7–S9)".
 
 ## Goal
 
