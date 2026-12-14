@@ -347,10 +347,27 @@ fn notes(had_layout: bool, merged: &blueprint_doc::Merged) -> Vec<String> {
                 .to_string(),
         );
     }
-    if !merged.placed.is_empty() {
+    if !merged.arranged.is_empty() {
         notes.push(format!(
-            "placed beside the existing nodes: {}",
-            merged.placed.join(", ")
+            "arranged by their wires and groups, as their graph had no placed boxes: {}",
+            merged.arranged.join(", ")
+        ));
+    }
+    if !merged.under_group.is_empty() {
+        let each: Vec<String> = merged
+            .under_group
+            .iter()
+            .map(|(key, group)| format!("{key} ({group})"))
+            .collect();
+        notes.push(format!(
+            "placed under their group's frame: {}",
+            each.join(", ")
+        ));
+    }
+    if !merged.beside.is_empty() {
+        notes.push(format!(
+            "placed beside the existing nodes, arranged by their wires and groups: {}",
+            merged.beside.join(", ")
         ));
     }
     if merged.dropped > 0 {
@@ -1207,10 +1224,13 @@ mod tests {
                   "wire": ["render.html", "browser.page"], "why": "no node \"browser\"" },
             ])
         );
-        // The body had no layout; both machines were new and were placed.
+        // The body had no layout, and the plan had no placed box: both
+        // machines were arranged by their wires, fetch left of render.
         assert_eq!(
             j["notes"],
-            serde_json::json!(["placed beside the existing nodes: main/fetch, main/render"])
+            serde_json::json!([
+                "arranged by their wires and groups, as their graph had no placed boxes: main/fetch, main/render"
+            ])
         );
 
         // It is stored, at the new rev, and the export gives the body back.
@@ -1427,9 +1447,9 @@ mod tests {
     }
 
     /// The Done-when line: after an AI write the canvas keeps every box where
-    /// it was, and the new nodes sit in a column beside them.
+    /// it was, and the new nodes sit in a block beside them.
     #[tokio::test]
-    async fn test_after_a_write_survivors_keep_their_place_and_new_nodes_get_a_column() {
+    async fn test_after_a_write_survivors_keep_their_place_and_new_nodes_get_a_block() {
         let w = world().await;
         let token = mint_as_owner(&w, "writer", "write", "").await;
         let (_, before) = stored(&w, w.flow).await;
@@ -1503,11 +1523,116 @@ mod tests {
             }
         }
         for (i, a) in new.iter().enumerate() {
-            assert_eq!(a.1, new[0].1, "{} is in the one column", a.0);
             for b in &new[i + 1..] {
-                let apart = a.2 + a.4 <= b.2 || b.2 + b.4 <= a.2;
+                let apart =
+                    a.1 + a.3 <= b.1 || b.1 + b.3 <= a.1 || a.2 + a.4 <= b.2 || b.2 + b.4 <= a.2;
                 assert!(apart, "{} overlaps {}", a.0, b.0);
             }
+        }
+        // The block starts level with the topmost survivor.
+        let top = boxes
+            .iter()
+            .filter(|b| survivors.contains(&b.0))
+            .map(|b| b.2)
+            .fold(f64::MAX, f64::min);
+        let block_top = new.iter().map(|b| b.2).fold(f64::MAX, f64::min);
+        assert_eq!(block_top, top);
+    }
+
+    /// The from-scratch case the issue is about: a plan an AI writes into an
+    /// empty one lands arranged by its wires, not as one tall column, with
+    /// its groups side by side in first-seen order.
+    #[tokio::test]
+    async fn test_a_plan_written_from_scratch_lands_arranged_with_its_groups_side_by_side() {
+        let w = world().await;
+        let token = mint_as_owner(&w, "writer", "write", "").await;
+        // Two groups, `now` first, each a little chain, and one wire across.
+        let body = r#"{"v":1,"root":"main","graphs":{"main":{"nodes":{"old_in":{"kind":"machine","group":"now","out":{"o":"T"}},"new_in":{"kind":"machine","group":"new","out":{"o":"T"}},"old_out":{"kind":"machine","group":"now","in":{"i":"T"}},"new_mid":{"kind":"machine","group":"new","in":{"i":"T"},"out":{"o":"T"}},"new_out":{"kind":"machine","group":"new","in":{"i":"T"}}},"wires":[["old_in.o","old_out.i"],["new_in.o","new_mid.i"],["new_mid.o","new_out.i"],["old_in.o","new_mid.i"]]}}}"#;
+        let a = ai_put(&w, SCRATCH_JSON, &token, "\"1\"", body).await;
+        assert_eq!(a.status, StatusCode::OK, "{}", a.body);
+        assert!(json(&a)["notes"][0]
+            .as_str()
+            .unwrap()
+            .starts_with("arranged by their wires"));
+        let (_, text) = stored(&w, w.scratch).await;
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let x = |n: &str| v["layout"][format!("main/{n}")][0].as_f64().unwrap();
+        // Each group flows left to right, and `now` (seen first) is the
+        // column on the left: every one of its boxes is left of every box
+        // of `new`.
+        assert!(x("old_in") < x("old_out"));
+        assert!(x("new_in") < x("new_mid") && x("new_mid") < x("new_out"));
+        for old in ["old_in", "old_out"] {
+            for new in ["new_in", "new_mid", "new_out"] {
+                assert!(x(old) < x(new), "{old} is not left of {new}");
+            }
+        }
+        // Not a column: the five boxes use at least three different x.
+        let mut xs: Vec<i64> = ["old_in", "old_out", "new_in", "new_mid", "new_out"]
+            .iter()
+            .map(|n| x(n) as i64)
+            .collect();
+        xs.sort_unstable();
+        xs.dedup();
+        assert!(xs.len() >= 3, "{xs:?}");
+    }
+
+    /// An AI adds two nodes to an arranged, grouped plan: one with no group,
+    /// one in `now`. No old box moves; the `now` one goes under that group's
+    /// lowest box, the other beside everything, and `notes` says which.
+    #[tokio::test]
+    async fn test_a_new_node_in_a_framed_group_goes_under_it_and_old_boxes_stay() {
+        let w = world().await;
+        let token = mint_as_owner(&w, "writer", "write", "").await;
+        let first = r#"{"v":1,"root":"main","graphs":{"main":{"nodes":{"a":{"kind":"machine","group":"now","out":{"o":"T"}},"b":{"kind":"machine","group":"now","in":{"i":"T"}},"c":{"kind":"machine","group":"new"}},"wires":[["a.o","b.i"]]}}}"#;
+        let a = ai_put(&w, SCRATCH_JSON, &token, "\"1\"", first).await;
+        assert_eq!(a.status, StatusCode::OK, "{}", a.body);
+        let (_, before) = stored(&w, w.scratch).await;
+        let was: serde_json::Value = serde_json::from_str(&before).unwrap();
+
+        let second = r#"{"v":1,"root":"main","graphs":{"main":{"nodes":{"a":{"kind":"machine","group":"now","out":{"o":"T"}},"b":{"kind":"machine","group":"now","in":{"i":"T"}},"c":{"kind":"machine","group":"new"},"loose":{"kind":"machine"},"more":{"kind":"machine","group":"now"}},"wires":[["a.o","b.i"]]}}}"#;
+        let a = ai_put(&w, SCRATCH_JSON, &token, "\"2\"", second).await;
+        assert_eq!(a.status, StatusCode::OK, "{}", a.body);
+        let notes = json(&a)["notes"].to_string();
+        assert!(
+            notes.contains("placed under their group's frame: main/more (now)"),
+            "{notes}"
+        );
+        assert!(
+            notes.contains(
+                "placed beside the existing nodes, arranged by their wires and groups: main/loose"
+            ),
+            "{notes}"
+        );
+
+        let (_, after) = stored(&w, w.scratch).await;
+        let now: serde_json::Value = serde_json::from_str(&after).unwrap();
+        for old in ["a", "b", "c"] {
+            let key = format!("main/{old}");
+            assert_eq!(now["layout"][&key], was["layout"][&key], "{key} moved");
+        }
+        // `more` sits under `now`'s lowest box, at its x.
+        let doc = blueprint_doc::parse(&after).unwrap();
+        let at = |n: &str| {
+            let p = &now["layout"][format!("main/{n}")];
+            (p[0].as_f64().unwrap(), p[1].as_f64().unwrap())
+        };
+        let size = |n: &str| blueprint_doc::node_size(n, &doc.graphs["main"].nodes[n], &doc);
+        // The lowest bottom; on a tie, the first such box in document order.
+        let bottom = |n: &str| at(n).1 + size(n).1;
+        let deepest = bottom("a").max(bottom("b"));
+        let lowest = ["a", "b"]
+            .into_iter()
+            .find(|n| bottom(n) == deepest)
+            .unwrap();
+        assert_eq!(at("more").0, at(lowest).0);
+        assert!(at("more").1 >= at(lowest).1 + size(lowest).1);
+        // `loose` is right of every other box.
+        for other in ["a", "b", "c", "more"] {
+            assert!(
+                at("loose").0 >= at(other).0 + size(other).0,
+                "loose is not right of {other}"
+            );
         }
     }
 

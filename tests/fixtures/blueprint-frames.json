@@ -1,0 +1,5 @@
+{
+ "about": "A group's frame, in u: the padding round its members' boxes and the height of its name above that. src/blueprint_layout.rs spaces groups by these (FRAME_PAD, FRAME_LABEL) and static/blueprint-model.js draws frames by them (FRAME); both test suites read this file, or two groups' frames would overlap on the canvas.",
+ "pad": 1,
+ "label": 2
+}

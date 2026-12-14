@@ -203,8 +203,10 @@ Tracking issue: #29.
   Rust (`src/blueprint_layout.rs`) behind a compute-only route. Merged to
   `dev` 2026-12-14 on the owner's go (#48):
   `docs/manifests/2026-12-06-blueprints-auto-arrange.md` (epic #42).
-- 🚧 S8–S9: an AI's write placed by the arranger, groups drawn as frames —
-  owner's go 2026-12-13, not started; same plan (epic #42).
+- ✅ S8–S9: an AI's write placed by the arranger, groups drawn as frames,
+  plus S7's selection and glide — built on dev's S7 engine (the owner's
+  call 2026-12-14). Merged to `dev` 2026-12-14 on the owner's go (#49);
+  same plan (epic #42).
 - ✅ Port presses and machine double-click (#38): a wire starts only from a
   port's dot, name or type, and double-clicking a machine opens the field you
   clicked in the inspector. Merged to `dev` 2026-12-13 on the owner's go,

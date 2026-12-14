@@ -142,13 +142,28 @@
     function step(from, to, word) {
       if (!editable) return;
       if (!from.length) { announce('Nothing to ' + word + '.'); return; }
+      var before = M.positionsOf(doc, G);
       to.push(JSON.stringify(doc));
       doc = JSON.parse(from.pop());
       arrowRunAt = 0;
       selWire = null; // a position in the wire list, which undo can reshuffle
       rerender();
+      glideFrom(before);
       changed();
       announce(word === 'undo' ? 'Undone.' : 'Redone.');
+    }
+
+    // ── Glide ────────────────────────────────────────────────────────────────
+    // Boxes that an Arrange, an Undo or a Redo moved glide to their new place
+    // over about 200 ms, or jump there when the system asks for less motion.
+    // The document already holds the new corners; only the drawing glides
+    // (the view's own geometry), so a save never sees a half-way position.
+    function reducedMotion() {
+      return !!(root.matchMedia && root.matchMedia('(prefers-reduced-motion: reduce)').matches);
+    }
+
+    function glideFrom(before, done) {
+      v.glide(before, reducedMotion() ? 0 : 200, done);
     }
 
     // ── View ─────────────────────────────────────────────────────────────────
@@ -301,6 +316,8 @@
 
     function onDown(e) {
       if (drag) return;
+      // A press ends a glide at once: what it lands on is where it ends.
+      v.stopGlide();
       rect = viewport.getBoundingClientRect();
       var p = local(e);
       // Keys follow the pointer into the canvas, whatever had focus before.
@@ -1126,10 +1143,12 @@
 
     // ── Arrange ──────────────────────────────────────────────────────────────
     // Posts the document to the server's arranger and applies the positions
-    // it answers as one edit: one undo step, saved like a drag. The question
-    // writes nothing, so it does not wait for the save queue; instead an
-    // answer lands only if the document is still exactly what was sent and
-    // the tab still edits (arrangeVerdict). One question at a time.
+    // it answers as one edit: one undo step, saved like a drag, the boxes
+    // gliding there. With machines selected, only those are laid out, beside
+    // the rest. The question writes nothing, so it does not wait for the save
+    // queue; instead an answer lands only if the document is still exactly
+    // what was sent and the tab still edits (arrangeVerdict). One question at
+    // a time.
     var arrangeUrl = editable ? (rootEl.dataset.arrange || '') : '';
     var arrangeBtn = rootEl.querySelector('[data-bp-action="arrange"]');
     var arranging = false, arrangeNoteTimer = 0;
@@ -1141,7 +1160,7 @@
       if (!arrangeBtn || gone) return;
       clearTimeout(arrangeNoteTimer);
       arrangeBtn.setAttribute('aria-busy', text === 'Arranging…' ? 'true' : 'false');
-      if (!text) { arrangeBtn.innerHTML = arrangeLabel; arrangeBtn.title = 'Lay the graph out by its wires (L)'; return; }
+      if (!text) { arrangeBtn.innerHTML = arrangeLabel; arrangeBtn.title = 'Lay the graph out by its wires, or only the selected machines, beside the rest (L)'; return; }
       arrangeBtn.textContent = text;
       if (why) arrangeBtn.title = why;
       if (text !== 'Arranging…') arrangeNoteTimer = setTimeout(function () { arrangeNote(''); }, 4000);
@@ -1153,15 +1172,24 @@
     }
 
     function arrange() {
-      if (!editable || paused || gone || reverting || !arrangeUrl) return;
+      if (!editable || paused || gone || reverting || drag || !arrangeUrl) return;
       if (arranging) { announce('Still arranging.'); return; }
-      if (!Object.keys(doc.graphs[G].nodes).length) { announce('Nothing to arrange.'); return; }
+      var all = Object.keys(doc.graphs[G].nodes);
+      if (!all.length) { announce('Nothing to arrange.'); return; }
       var errs = M.validate(doc);
       if (errs.length) { arrangeFailed(errs[0]); return; }
+      // The selection, when it is some of the graph and not all of it. Names
+      // hold no comma (NAME_RE), so a comma joins them.
+      var picked = Array.from(sel).filter(function (n) { return doc.graphs[G].nodes[n]; });
+      var some = picked.length > 0 && picked.length < all.length;
+      var query = '?graph=' + encodeURIComponent(G) + (some ? '&nodes=' + picked.map(encodeURIComponent).join(',') : '');
+      // A request line past a few kB may be refused on the way; a selection
+      // that large is better arranged whole.
+      if (query.length > 6000) { arrangeFailed('too many machines selected: select fewer, or none to arrange the whole graph'); return; }
       var sent = JSON.stringify(doc);
       arranging = true;
       arrangeNote('Arranging…');
-      fetch(arrangeUrl + '?graph=' + encodeURIComponent(G), {
+      fetch(arrangeUrl + query, {
         method: 'POST',
         credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json' },
@@ -1178,19 +1206,26 @@
           arrangeFailed((j && j.errors && j.errors[0]) || 'the server could not lay it out');
           return;
         }
-        var state = { editable: editable, paused: paused, reverting: reverting, gone: gone };
+        // A field still being typed in commits only on `change`, and the
+        // redraw below rebuilds the inspector, which would drop its text.
+        // Commit it first, as the poll does: if it changed the plan, the
+        // answer is stale and dropped below.
+        commitFocused();
+        var state = { editable: editable, paused: paused, reverting: reverting, gone: gone, drag: !!drag };
         if (!M.arrangeVerdict(state, sent, JSON.stringify(doc))) {
           arrangeNote('');
           announce('The plan changed while it was being arranged, so nothing moved. Press Arrange again.');
           return;
         }
-        var moved = 0;
+        var before = M.positionsOf(doc, G), moved = 0;
         var err = edit(function (work) { moved = M.applyArrange(work, G, j.layout); return ''; });
         arrangeNote('');
         if (err) { arrangeFailed(err); return; }
         if (!moved) { announce('Already arranged.'); return; }
-        fit();
-        var n = Object.keys(doc.graphs[G].nodes).length;
+        // A selection lands beside the rest, where the owner is looking; the
+        // whole graph may change shape, so it is fitted once it has landed.
+        glideFrom(before, function () { if (!some && !gone) fit(); });
+        var n = some ? picked.length : all.length;
         announce('Arranged ' + n + (n === 1 ? ' machine' : ' machines') + '. Ctrl + Z to undo.');
       }).catch(function () {
         arranging = false;
@@ -1244,6 +1279,7 @@
         clearTimeout(saveTimer);
         clearInterval(pollTimer);
         clearTimeout(arrangeNoteTimer);
+        v.stopGlide();
       },
       attached: function () { return rootEl.isConnected; },
       poll: poll,

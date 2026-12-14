@@ -533,5 +533,44 @@ function canvasMeasure(name, n, doc) {
   eq(M.applyArrange(doc, 'nope', layout), 0, 'an unknown graph takes nothing');
 }
 
+// ── Groups, frames, and where a glide starts ────────────────────────────────
+{
+  const FR = JSON.parse(fs.readFileSync(join(__dirname, '..', 'fixtures', 'blueprint-frames.json'), 'utf8'));
+  eq([M.FRAME.pad, M.FRAME.label], [FR.pad, FR.label], 'frame padding and label height are the ones the server arranges by');
+
+  const doc = { v: 1, root: 'main', graphs: { main: { nodes: {
+    a: { kind: 'machine', group: 'now' },
+    b: { kind: 'machine', group: 'new' },
+    c: { kind: 'machine', group: 'now' },
+    d: { kind: 'machine' },
+    e: { kind: 'machine', group: '' },
+  }, wires: [] } }, layout: { 'main/a': [0, 0], 'main/b': [30, 0], 'main/c': [4, 10], 'main/d': [60, 0] } };
+  const geo = M.geometry(doc, 'main');
+  const fr = M.frames(geo);
+  eq(fr.map((f) => f.group), ['now', 'new'], 'one frame per group, first-seen order; no group and "" draw none');
+  const now = fr[0], m = M.measure('c', doc.graphs.main.nodes.c, doc);
+  eq([now.x, now.y], [-FR.pad, -FR.pad - FR.label], 'a frame starts its padding and label above-left of its first box');
+  eq([now.x + now.w, now.y + now.h], [4 + m.w + FR.pad, 10 + m.h + FR.pad], 'and reaches past its furthest box by the padding');
+  const b = M.bounds(geo);
+  eq([b.x1, b.y1], [-FR.pad, -FR.pad - FR.label], 'Fit shows the frames too');
+  eq(M.groupOf({ group: 'x' }), 'x', 'groupOf reads a group');
+  eq([M.groupOf({}), M.groupOf({ group: '' }), M.groupOf(null)], [null, null, null], 'and none for absent, empty or no node');
+
+  const d2 = M.clone(doc);
+  eq(M.setGroup(d2, 'main', 'd', '  walk '), '', 'setGroup sets a group');
+  eq(d2.graphs.main.nodes.d.group, 'walk', 'trimmed');
+  M.setGroup(d2, 'main', 'd', '   ');
+  ok(!('group' in d2.graphs.main.nodes.d), 'an empty group is removed, not stored as ""');
+  ok(M.setGroup(d2, 'main', 'zz', 'x') !== '', 'setGroup on a missing node says so');
+  eq(M.validate(d2), [], 'a plan with groups is valid');
+
+  const pos = M.positionsOf(doc, 'main');
+  eq([pos.a, pos.c, pos.e], [[0, 0], [4, 10], [0, 0]], 'positionsOf reads each corner, the origin for a node with none');
+  eq(M.positionsOf(doc, 'nowhere'), {}, 'and nothing for a graph that is not there');
+
+  const text = JSON.stringify(doc);
+  ok(!M.arrangeVerdict({ editable: true, drag: true }, text, text), 'an Arrange answer does not land in the middle of a drag');
+}
+
 console.log((fails ? fails + ' FAILED, ' : '') + checks + ' checks' + (fails ? '' : ', all passed'));
 process.exitCode = fails ? 1 : 0;

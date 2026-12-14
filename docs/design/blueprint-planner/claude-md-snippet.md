@@ -33,9 +33,17 @@ so the plan stays true.
   that names it.
 - **A rename changes the URL.** Projects and plans are addressed by name, so
   if the owner renames one, these URLs move with it: get the index again.
-- **No `layout`.** The JSON has no positions and you send none; the server
-  keeps the boxes where they are and places the nodes you add. `notes` in the
-  PUT's answer says what it did.
+- **No `layout`.** The JSON has no positions and you send none. The server
+  keeps every box where it is and lays out the nodes you add by their wires:
+  a plan you write from scratch is arranged whole, and new nodes in an
+  arranged plan go in a block beside it. `notes` in the PUT's answer says
+  what it did.
+- **Groups.** Give a node `"group": "<name>"` (text) to say which part of the
+  design it belongs to, for example `now` and `new` for before and after.
+  Each group is drawn as a labelled frame, side by side in the order the
+  groups first appear, and a node you add to a group that already has a
+  frame goes under it. Leave `group` out for no group. The outline ends
+  each node's line with its group, like `[now]`.
 - A `400` lists everything unreadable about the document; nothing was saved.
   A `429` means slow down: wait a few seconds and try again. A `503` means
   the site's database is busy: wait a few seconds and try again; your token

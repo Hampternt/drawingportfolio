@@ -1,6 +1,6 @@
 # Blueprints part 3 — S7–S9: auto-arrange, AI placement, groups
 
-**Status:** approved 2026-12-13 (owner's go, with the "taken as recommended" items below). S7 merged to `dev` 2026-12-14 on the owner's go (#48, from `kepler/43-feat/research-task-approach`). S8 and S9 not started. Tracking: epic #42, with sub-issues for S7, S8 and S9; milestone "Blueprints part 3 (S7–S9)".
+**Status:** approved 2026-12-13 (owner's go, with the "taken as recommended" items below). S7 merged to `dev` 2026-12-14 on the owner's go (#48, from `kepler/43-feat/research-task-approach`). S8 and S9 built 2026-12-14 on `kepler/42-feat/auto-arrange-graph-boxes`, on dev's S7, and merged to `dev` 2026-12-14 on the owner's go (#49). Tracking: epic #42, with sub-issues for S7, S8 and S9; milestone "Blueprints part 3 (S7–S9)".
 
 ## Goal
 
@@ -49,6 +49,18 @@ Made by the owner (2026-12-13), at S7's planning:
   Revisit if the seed plan reads badly. Not chosen: capped placeholders.
 - **Wired subgraphs not connected to each other share one layering**, as the
   issue words it. Not chosen: each component laid out apart and stacked.
+
+Made by the owner at S8–S9's build:
+
+- **S8 and S9 on one branch** (2026-12-13), the #42 task's, not the
+  sub-issue worktrees.
+- **S8 and S9 ported onto dev's S7** (2026-12-14). The #42 branch had built
+  its own S7 alongside S8–S9 before #48 landed; the owner kept dev's engine,
+  route and button as shipped and had S8–S9 brought onto them. Not chosen:
+  replacing dev's S7 with the branch's. The branch's own S7 is kept locally
+  as `backup/42-own-s7-41e377e`.
+- *Taken as recommended:* S7 shipped without two "Done when" items, Arrange
+  on a selection and the glide; they are built here, with S9.
 
 Made by the owner (2026-12-13):
 
@@ -200,8 +212,8 @@ script's header), run the site, sign in as the owner, open Blueprints.
    Arrange it moves to that group's frame.
 3. Drag a box, then press Arrange while a save is in flight: nothing
    doubles, the tab ends "Saved", no "changed elsewhere" banner.
-4. With a write token, PUT a plan from scratch (curl example in the seed
-   notes): reload, the plan is arranged and grouped. PUT again with two new
+4. With a write token, PUT a plan from scratch (the curl below): reload, the
+   plan is arranged and grouped. PUT again with two new
    nodes, one with no group and one in `now`: the old boxes stay put, the
    ungrouped one sits in a block beside them, the `now` one under the `now`
    frame's lowest box (the frame grows to take it in), and the answer's
@@ -211,6 +223,21 @@ script's header), run the site, sign in as the owner, open Blueprints.
 6. Sign out, open `/blueprints`: the demo has no Arrange button and nothing
    is sent. POST to the arrange route without a session: refused like every
    other owner route.
+
+**The curl for step 4.** Mint a write token for the plan on the token panel
+(`/blueprints/tokens`), then, with the site on `:3000`:
+
+```bash
+T=bp_…   # the token, shown once
+P=http://localhost:3000/api/blueprints/ai/drawingportfolio/scratch
+REV=$(curl -s -D - -o /dev/null -H "Authorization: Bearer $T" "$P.json" | grep -i '^etag' | tr -dc 0-9)
+curl -s -X PUT -H "Authorization: Bearer $T" -H "If-Match: $REV" \
+  -H 'Content-Type: application/json' --data-binary @plan.json "$P.json"
+```
+
+where `plan.json` is a made-up plan with some `"group"` fields and no
+`layout`. The answer's `notes` name what was arranged; fetch the ETag again
+before the second PUT.
 
 ## Built
 
@@ -309,3 +336,103 @@ which this change did not cause.
   test_the_list_shows_scope_plans_and_use` failed once in a full run. It
   reads the panel before the token's spawned `last_used_at` touch has
   landed. It passes alone and in both gate runs; it is not touched here.
+
+### S8 + S9 — an AI's new nodes placed, groups and frames (2026-12-14)
+
+Built on `kepler/42-feat/auto-arrange-graph-boxes`, on dev's S7 (#48), in
+three commits after `7be5249`.
+
+**What changed**
+
+- `src/blueprint_layout.rs`: `arrange()` lays groups out as framed columns
+  side by side in first-seen order (each on its own, wrapping past 1500 u);
+  a plan with no group lays out exactly as before. A block beside placed
+  boxes clears their frames. `arrange_whole()` is the whole-graph Arrange,
+  keeping the corner of the graph's frames, so a second press moves nothing.
+  `place_new()` is an AI's write: a graph with no placed box is arranged
+  whole; a new member of a framed group goes under its lowest box when the
+  frame it grows into covers nothing outside the group it did not already;
+  the rest go in one block beside everything. **Bounds:** a block that would
+  cross ±100 000 u is moved whole (`fit`, and `beside()` tries the other
+  sides, then slides), one too big for the plane is laid out as grids with
+  its wires set aside, and positions are floored, not truncated. 14 tests
+  added, and S7's near-limit test now also checks bounds and overlaps.
+- `src/blueprint_doc.rs`: `"group"` in the validator and on `Node`;
+  `[group]` ending each `outline.md` line, and on the HTML outline;
+  `merge_layout` calls `place_new` and reports `arranged`, `under_group`
+  and `beside`; `MAX_POSITION` is public.
+- `src/routes/blueprint.rs`: the arrange route takes `nodes=a,b` (a
+  selection, laid out beside the rest; a stray name a 400).
+- `src/routes/blueprint_ai.rs`: `notes` names what went where; tests for a
+  plan written from scratch and a node added to a framed group.
+- `static/blueprint-model.js` (`FRAME`, `groupOf`, `frames`, `setGroup`,
+  `positionsOf`, `bounds` takes frames in, `arrangeVerdict` refuses during a
+  drag), `blueprint-view.js` (frames, the glide), `blueprint-app.js` (the
+  selection, the glide on Arrange, Undo and Redo, a typed-in field committed
+  before an answer lands), `blueprint-inspector.js` (the Group field).
+- `tests/fixtures/blueprint-frames.json` (new) and five group cases in
+  `blueprint-validation.json`; the snippet and its test; the seed's
+  `plugin-loader` (thirty machines, four groups); `CLAUDE.md`, the design
+  README, `docs/INVENTORY.md`, `docs/WORKTREES.md`.
+
+**Review.** The branch's first build (its own S7 with S8–S9) had a review of
+the saved-data path, robustness and the editor: three finders, two refuters
+each. All seven confirmed findings were carried into this port and have
+tests here:
+- the grown-frame check (two cases, plus a stored fraction hiding a
+  collision);
+- the bounds (a tall layer, a graph near the edge);
+- the typed-in field;
+- the button style (already right on dev).
+
+Since then the engine underneath is dev's, which that review did not read,
+and the frame-aware `beside()` is new. Its tests pass. A second review of
+the ported saved-data path is offered, not run.
+
+**Done differently, or worth knowing**
+
+- *Left as decided:* when the spot under a group is taken, or its grown
+  frame would cover something, the new member falls back to the block
+  beside. A frame is drawn round all its members, so that group's frame
+  then stretches across to the block until Arrange. The alternative is to
+  try more spots next to the frame (under its whole bottom edge, or right of
+  it within its height) before falling back. That is the owner's call.
+- dev's engine lines each box's input up with the output feeding it
+  exactly, so a long chain (the seed's ten-step `walk`) climbs one port row
+  per step. That is S7's coordinate rule and is untouched here; a box that
+  never climbs above the one feeding it would read as a level row.
+- A selection is sent in the query, so one longer than about 6 000
+  characters of names is refused in the editor with a hint to arrange the
+  whole graph.
+- The ttrpgtools `CLAUDE.md` edit waits for the release and the owner's go.
+
+**Smoke load** (headless Chromium, the worktree's dev DB with the seed): the
+demo has no Arrange button and `L` there sends nothing; on `csv-import`,
+Arrange moved all 12 boxes, the glide visible half-way, and saved (rev 2); two boxes shift-selected and `L` moved only those two (rev 3), and
+Undo restored them exactly; `plugin-loader` shows the frames now / new /
+walk / decisions; the Group field holds `now` for `logger`, and setting it
+to `walk` reframed it and saved; the outline
+carries 30 `[group]` tags. The only console error was `/favicon.ico`
+404ing in dev, which existed before.
+
+**Full gate** (`./scripts/verify.sh`, 2026-12-14, after the last code
+change):
+
+```
+=== cargo fmt --check
+=== cargo clippy        (18 distinct warnings, the baseline; none in the files #42 touched)
+=== cargo test
+test result: ok. 577 passed; 0 failed   (drawingportfolio)
+test result: ok. 2 passed; 0 failed     (tests/json_input.rs)
+test result: ok. 8 passed; 0 failed     (tests/static_assets.rs)
+test result: ok. 709 passed; 0 failed   (drinkinggame unit)
+test result: ok. 255 passed; 0 failed   (drinkinggame/tests/http.rs)
+=== node --check (static JS)
+=== node (the board suites)
+ok   docs/design/sorting-live/src/model.test.js — passed 265/265 checks
+ok   docs/design/sorting-live/src/board.test.js — passed 193/193 checks
+ok   tests/js/blueprint-model.test.js — 530 checks, all passed
+VERIFY OK — fmt, clippy, tests, JS syntax, board suites all clean.
+```
+
+Workspace: 1551 tests (was 1533), in `CLAUDE.md` and `/docs`.
