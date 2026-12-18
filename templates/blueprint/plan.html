@@ -8,8 +8,10 @@
    editor's two URLs; data-rev is the rev the page was rendered at, which the
    first save sends as If-Match. data-rev-url is where the tab asks, now and
    then, whether an AI or another tab has saved a newer rev. data-history is
-   the History tab's fragment, fetched again after each save. #}
-{% block bp_attrs %}id="bp-app" data-mode="{% if editable %}edit{% else %}read{% endif %}" data-rev="{{ rev }}" data-save="{{ save_url }}" data-outline="{{ outline_url }}" data-rev-url="{{ rev_url }}" data-history="{{ history_url }}" hx-history="false"{% endblock %}
+   the History tab's fragment, fetched again after each save. data-arrange is
+   where the Arrange button posts the document to have it laid out; it writes
+   nothing, and the answer is applied as one edit. #}
+{% block bp_attrs %}id="bp-app" data-mode="{% if editable %}edit{% else %}read{% endif %}" data-rev="{{ rev }}" data-save="{{ save_url }}" data-outline="{{ outline_url }}" data-rev-url="{{ rev_url }}" data-history="{{ history_url }}" data-arrange="{{ arrange_url }}" hx-history="false"{% endblock %}
 
 {% block bp_main %}
 <div class="bp-main">
@@ -43,6 +45,7 @@
     {% endif %}
     {% include "blueprint/partials/zoom.html" %}
     {% if editable %}
+    <button type="button" class="hm-btn hm-btn--sm hm-btn--secondary" data-bp-action="arrange" aria-keyshortcuts="L" title="Lay the graph out by its wires, or only the selected machines, beside the rest (L)">Arrange <kbd class="hm-kbd">L</kbd></button>
     <button type="button" class="hm-btn hm-btn--sm hm-btn--primary" data-bp-action="add">Add machine <kbd class="hm-kbd">A</kbd></button>
     {% endif %}
     </div>
@@ -54,7 +57,7 @@
     {# Shown by the editor while the plan has no machines. #}
     <div class="bp-empty" id="bp-empty" hidden>
       <h2 class="bp-empty__title">An empty plan.</h2>
-      <p class="bp-empty__text">Double-click the grid or press <kbd class="hm-kbd">A</kbd> to place a machine. Once there is one, drag from any port into empty space to add the next one already wired.</p>
+      <p class="bp-empty__text">Double-click the grid or press <kbd class="hm-kbd">A</kbd> to place a machine. Once there is one, drag from a port's dot, name or type into empty space to add the next one already wired.</p>
       <button type="button" class="hm-btn hm-btn--sm hm-btn--primary" data-bp-action="add">Add machine</button>
     </div>
     {# The add-node search box, opened by a wire dropped on empty grid. #}
@@ -80,7 +83,7 @@
     <button type="button" class="bp-tab" data-bp-tab="history" aria-pressed="false">History</button>
   </div>
   <div class="bp-inspector" id="bp-inspector" hidden>
-    <p class="bp-inspector__none">Select a machine on the canvas to edit its name, ports, status and note.</p>
+    <p class="bp-inspector__none">Select a machine on the canvas to edit its name, ports, status, group and note.</p>
   </div>
   {% else %}
   <div class="bp-side__head">

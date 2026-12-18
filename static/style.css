@@ -5047,6 +5047,7 @@ body.site-dark .bp-outline__node {
 body.site-dark .bp-outline__line { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
 body.site-dark .bp-outline__name { font-family: var(--font-mono); font-size: var(--text-13); font-weight: 500; color: var(--text-strong); }
 body.site-dark .bp-outline__kind { font-family: var(--font-mono); font-size: var(--text-11); color: var(--text-muted); }
+body.site-dark .bp-outline__group { font-family: var(--font-mono); font-size: var(--text-11); color: var(--ink-300); }
 body.site-dark .bp-outline__ports,
 body.site-dark .bp-outline__wires { font-family: var(--font-mono); font-size: var(--text-12); color: var(--ink-100); overflow-wrap: anywhere; }
 body.site-dark .bp-outline__wires { gap: 0.25rem; }
@@ -5436,6 +5437,35 @@ body.site-dark .bp-ghost {
 }
 body.site-dark .bp-nodes { position: absolute; left: 0; top: 0; }
 
+/* ── Group frames ──
+   Drawn behind the wires, sized in u by the view from the members' boxes:
+   1u of padding and a 2u band on top for the name (M.FRAME, pinned by
+   tests/fixtures/blueprint-frames.json). One neutral outline, no tint, so
+   the status colours stay the loudest thing on the canvas. */
+body.site-dark .bp-frames { position: absolute; left: 0; top: 0; pointer-events: none; }
+body.site-dark .bp-frame {
+  position: absolute;
+  left: 0;
+  top: 0;
+  border: 0.0625rem solid var(--ink-600);
+  border-radius: 0.5rem;
+  background: rgba(242,238,248,.015);
+}
+body.site-dark .bp-frame__label {
+  position: absolute;
+  left: 0.75rem;
+  top: 0.5rem;
+  max-width: calc(100% - 1.5rem);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-family: var(--font-mono);
+  font-size: 0.6875rem;
+  line-height: 1rem;
+  letter-spacing: 0.04em;
+  color: var(--ink-300);
+  white-space: nowrap;
+}
+
 /* ── Wires ── */
 body.site-dark .bp-wire__line {
   fill: none;
@@ -5578,9 +5608,14 @@ body.site-dark .bp-port {
   height: 1.5rem;
   padding: 0 0.875rem;
   white-space: nowrap;
-  cursor: crosshair;
 }
 body.site-dark .bp-port--out { flex-direction: row-reverse; }
+/* The crosshair is where a wire starts: the dot, the name and the type, and
+   only in an editor that can still wire. The rest of the row keeps the
+   machine's grab, and the demo and the read view never wire at all. */
+body.site-dark [data-mode="edit"] .bp-viewport:not(.is-paused) .bp-port__dot,
+body.site-dark [data-mode="edit"] .bp-viewport:not(.is-paused) .bp-port__name,
+body.site-dark [data-mode="edit"] .bp-viewport:not(.is-paused) .bp-port__type { cursor: crosshair; }
 body.site-dark .bp-port__name { color: var(--ink-100); }
 body.site-dark .bp-port__type { color: var(--bp-port); }
 /* The dot is 0.625u and centred on the node's outer edge, where the model

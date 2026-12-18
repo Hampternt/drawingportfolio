@@ -498,5 +498,79 @@ function canvasMeasure(name, n, doc) {
   eq(M.portColor('Vec<Row>'), M.portColor(' vec<row> '), 'colours still fold case and spaces');
 }
 
+// ── Arrange: when an answer may land, and how ─────────────────────────────
+{
+  const idle = { editable: true, paused: false, reverting: false, gone: false };
+  const but = (o) => Object.assign({}, idle, o);
+  const text = JSON.stringify(DEMO);
+  ok(M.arrangeVerdict(idle, text, text), 'an answer for the document as it still is applies');
+  ok(!M.arrangeVerdict(idle, text, text + ' '), 'one for a document edited meanwhile is dropped');
+  ok(!M.arrangeVerdict(but({ paused: true }), text, text), 'nothing lands once the banner is up');
+  ok(!M.arrangeVerdict(but({ editable: false }), text, text), 'nor on a tab that does not edit');
+  ok(!M.arrangeVerdict(but({ reverting: true }), text, text), 'nor while a revert is out');
+  ok(!M.arrangeVerdict(but({ gone: true }), text, text), 'nor after teardown');
+  ok(!M.arrangeVerdict(idle, undefined, undefined), 'and an answer to no question is dropped');
+
+  const doc = JSON.parse(text);
+  const names = Object.keys(doc.graphs.main.nodes);
+  const layout = {};
+  names.forEach((n, i) => { layout['main/' + n] = [i * 20, 0]; });
+  layout['main/ghost'] = [1, 1];
+  layout['db/' + Object.keys(doc.graphs.db.nodes)[0]] = [2, 2];
+  layout['main/constructor'] = [3, 3];
+  layout['main/' + names[0]] = [0, 0];
+  const before = JSON.stringify(doc.layout);
+  const changed = M.applyArrange(doc, 'main', layout);
+  ok(changed > 0 && changed <= names.length, 'it counts the positions it changed: ' + changed);
+  names.forEach((n, i) => eq(doc.layout['main/' + n], i === 0 ? [0, 0] : [i * 20, 0], 'main/' + n + ' takes its new place'));
+  ok(!('main/ghost' in doc.layout), 'a node the graph does not have gets no position');
+  ok(!('main/constructor' in doc.layout) || JSON.parse(before)['main/constructor'], 'nor does a name every object answers to');
+  eq(Object.keys(doc.layout).filter((k) => k.startsWith('db/')).map((k) => doc.layout[k]),
+    Object.keys(JSON.parse(before)).filter((k) => k.startsWith('db/')).map((k) => JSON.parse(before)[k]),
+    'another graph\'s positions are untouched');
+  eq(M.applyArrange(doc, 'main', layout), 0, 'the same answer again changes nothing');
+  eq(M.applyArrange(doc, 'main', { ['main/' + names[1]]: [1, 'x'] }), 0, 'a position that is not two numbers is not taken');
+  eq(M.applyArrange(doc, 'nope', layout), 0, 'an unknown graph takes nothing');
+}
+
+// ── Groups, frames, and where a glide starts ────────────────────────────────
+{
+  const FR = JSON.parse(fs.readFileSync(join(__dirname, '..', 'fixtures', 'blueprint-frames.json'), 'utf8'));
+  eq([M.FRAME.pad, M.FRAME.label], [FR.pad, FR.label], 'frame padding and label height are the ones the server arranges by');
+
+  const doc = { v: 1, root: 'main', graphs: { main: { nodes: {
+    a: { kind: 'machine', group: 'now' },
+    b: { kind: 'machine', group: 'new' },
+    c: { kind: 'machine', group: 'now' },
+    d: { kind: 'machine' },
+    e: { kind: 'machine', group: '' },
+  }, wires: [] } }, layout: { 'main/a': [0, 0], 'main/b': [30, 0], 'main/c': [4, 10], 'main/d': [60, 0] } };
+  const geo = M.geometry(doc, 'main');
+  const fr = M.frames(geo);
+  eq(fr.map((f) => f.group), ['now', 'new'], 'one frame per group, first-seen order; no group and "" draw none');
+  const now = fr[0], m = M.measure('c', doc.graphs.main.nodes.c, doc);
+  eq([now.x, now.y], [-FR.pad, -FR.pad - FR.label], 'a frame starts its padding and label above-left of its first box');
+  eq([now.x + now.w, now.y + now.h], [4 + m.w + FR.pad, 10 + m.h + FR.pad], 'and reaches past its furthest box by the padding');
+  const b = M.bounds(geo);
+  eq([b.x1, b.y1], [-FR.pad, -FR.pad - FR.label], 'Fit shows the frames too');
+  eq(M.groupOf({ group: 'x' }), 'x', 'groupOf reads a group');
+  eq([M.groupOf({}), M.groupOf({ group: '' }), M.groupOf(null)], [null, null, null], 'and none for absent, empty or no node');
+
+  const d2 = M.clone(doc);
+  eq(M.setGroup(d2, 'main', 'd', '  walk '), '', 'setGroup sets a group');
+  eq(d2.graphs.main.nodes.d.group, 'walk', 'trimmed');
+  M.setGroup(d2, 'main', 'd', '   ');
+  ok(!('group' in d2.graphs.main.nodes.d), 'an empty group is removed, not stored as ""');
+  ok(M.setGroup(d2, 'main', 'zz', 'x') !== '', 'setGroup on a missing node says so');
+  eq(M.validate(d2), [], 'a plan with groups is valid');
+
+  const pos = M.positionsOf(doc, 'main');
+  eq([pos.a, pos.c, pos.e], [[0, 0], [4, 10], [0, 0]], 'positionsOf reads each corner, the origin for a node with none');
+  eq(M.positionsOf(doc, 'nowhere'), {}, 'and nothing for a graph that is not there');
+
+  const text = JSON.stringify(doc);
+  ok(!M.arrangeVerdict({ editable: true, drag: true }, text, text), 'an Arrange answer does not land in the middle of a drag');
+}
+
 console.log((fails ? fails + ' FAILED, ' : '') + checks + ' checks' + (fails ? '' : ', all passed'));
 process.exitCode = fails ? 1 : 0;

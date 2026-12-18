@@ -501,6 +501,16 @@ mod tests {
             ("names, not indexes", "Names, not indexes"),
             ("a rename changes the URL", "A rename changes the URL"),
             (
+                "no layout: the server places what is added",
+                "you send none",
+            ),
+            (
+                "a plan from scratch is arranged",
+                "a plan you write from scratch is arranged whole",
+            ),
+            ("groups, as text on a node", r#""group": "<name>""#),
+            ("the outline tags each line with its group", "`[now]`"),
+            (
                 "a 503 is a busy database, not a dead token",
                 "A `503` means\n  the site's database is busy",
             ),

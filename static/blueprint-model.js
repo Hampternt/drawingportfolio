@@ -204,8 +204,39 @@
     return p ? [q.x + p[0], q.y + p[1]] : null;
   }
 
-  // The box around every node, its blueprint stack and, when `checks` is
-  // given, each dangling wire's stub and tag, so Fit shows all of them.
+  // ── Groups and their frames ────────────────────────────────────────────────
+  // A node's "group" names the frame it is drawn in. Absent or "" is none.
+  // The frame is worked out from the members' boxes every time and never
+  // stored: padded by FRAME.pad, with FRAME.label on top for the group's
+  // name. The server's arranger spaces groups by the same two numbers
+  // (FRAME_PAD and FRAME_LABEL in src/blueprint_layout.rs), and
+  // tests/fixtures/blueprint-frames.json pins both, or two groups' frames
+  // would overlap.
+  var FRAME = { pad: 1, label: 2 };
+
+  function groupOf(n) { return n && typeof n.group === 'string' && n.group !== '' ? n.group : null; }
+
+  // One frame per group with a member on the canvas, in the order each group
+  // is first seen: { group, x, y, w, h } in u.
+  function frames(geo) {
+    var by = new Map();
+    Object.keys(geo).forEach(function (name) {
+      var q = geo[name], g = groupOf(q.n);
+      if (g === null) return;
+      var x1 = q.x - FRAME.pad, y1 = q.y - FRAME.pad - FRAME.label;
+      var x2 = q.x + q.m.w + FRAME.pad, y2 = q.y + q.m.h + FRAME.pad;
+      var f = by.get(g);
+      if (!f) by.set(g, { group: g, x1: x1, y1: y1, x2: x2, y2: y2 });
+      else { f.x1 = Math.min(f.x1, x1); f.y1 = Math.min(f.y1, y1); f.x2 = Math.max(f.x2, x2); f.y2 = Math.max(f.y2, y2); }
+    });
+    return Array.from(by.values()).map(function (f) {
+      return { group: f.group, x: f.x1, y: f.y1, w: f.x2 - f.x1, h: f.y2 - f.y1 };
+    });
+  }
+
+  // The box around every node, its blueprint stack, its group's frame and,
+  // when `checks` is given, each dangling wire's stub and tag, so Fit shows
+  // all of them.
   function bounds(geo, checks) {
     var b = null;
     function grow(x1, y1, x2, y2) {
@@ -219,6 +250,7 @@
       var q = geo[k], extra = q.n.kind === 'blueprint' ? 0.375 : 0;
       grow(q.x, q.y, q.x + q.m.w + extra, q.y + q.m.h + extra);
     });
+    frames(geo).forEach(function (f) { grow(f.x, f.y, f.x + f.w, f.y + f.h); });
     (checks || []).forEach(function (w) {
       if (!w.dangling) return;
       var tag = danglingTag(w);
@@ -382,6 +414,7 @@
         if (KINDS.indexOf(n.kind) < 0) errs.push('node ' + at + ': unknown kind ' + JSON.stringify(n.kind));
         if (n.status !== undefined && STATUSES.indexOf(n.status) < 0) errs.push('node ' + at + ': unknown status ' + JSON.stringify(n.status));
         if (n.note !== undefined && typeof n.note !== 'string') errs.push('node ' + at + ': "note" must be text');
+        if (n.group !== undefined && typeof n.group !== 'string') errs.push('node ' + at + ': "group" must be text');
         ['in', 'out'].forEach(function (side) {
           if (n[side] === undefined) return;
           if (!isObj(n[side])) { errs.push('node ' + at + ': "' + side + '" must be an object'); return; }
@@ -685,6 +718,15 @@
     return '';
   }
 
+  // A group is trimmed; an empty one is removed rather than stored as "".
+  function setGroup(doc, g, node, group) {
+    var n = doc.graphs[g] && doc.graphs[g].nodes[node];
+    if (!n) return 'There is no node called ' + node + '.';
+    var text = String(group == null ? '' : group).trim();
+    if (text) n.group = text; else delete n.group;
+    return '';
+  }
+
   // ── "Did this plan change elsewhere?" ──────────────────────────────────────
   // The open tab asks the server for the plan's rev now and then (the poll in
   // blueprint-app.js), which is how it notices an AI's write. The two rules
@@ -711,6 +753,49 @@
     if (!s.attached || s.gone || s.paused || s.inFlight || s.rev !== askedAt) return '';
     if (typeof answer !== 'number' || !(answer > s.rev)) return '';
     return s.dirty ? 'lost' : 'clean';
+  }
+
+  // ── Arrange ────────────────────────────────────────────────────────────────
+  // The Arrange button posts the document and gets positions back, which it
+  // applies as one edit. The question writes nothing, so the tab's own save
+  // may land, and move the rev, while it is out: what makes an answer stale
+  // is the document changing, not the rev. Nor does it land in the middle of
+  // a drag. `s` is the tab's state when the answer arrives; `sent` and `now`
+  // are the document's text then and now.
+  function arrangeVerdict(s, sent, now) {
+    if (s.gone || s.paused || !s.editable || s.reverting || s.drag) return false;
+    return typeof sent === 'string' && sent === now;
+  }
+
+  // Writes an arrange answer's positions into `doc.layout`. Only a key of a
+  // node graph `g` still has, holding two finite numbers, is taken. Answers
+  // how many positions it changed: 0 means the graph was already arranged.
+  function applyArrange(doc, g, layout) {
+    var graph = doc.graphs[g], changed = 0;
+    if (!graph || !layout || typeof layout !== 'object') return 0;
+    if (!doc.layout) doc.layout = {};
+    Object.keys(layout).forEach(function (k) {
+      var p = layout[k], name = k.slice(g.length + 1);
+      if (k.slice(0, g.length + 1) !== g + '/') return;
+      if (!Object.prototype.hasOwnProperty.call(graph.nodes, name)) return;
+      if (!Array.isArray(p) || p.length !== 2 || !p.every(function (x) { return typeof x === 'number' && isFinite(x); })) return;
+      var old = doc.layout[k];
+      if (!old || old[0] !== p[0] || old[1] !== p[1]) changed++;
+      doc.layout[k] = [p[0], p[1]];
+    });
+    return changed;
+  }
+
+  // Every node's corner in graph g, as the layout holds it ({ name: [x, y] },
+  // the origin for one with none): what an Arrange, an Undo or a Redo glides
+  // the boxes from.
+  function positionsOf(doc, g) {
+    var out = {}, nodes = (doc.graphs[g] || { nodes: {} }).nodes;
+    Object.keys(nodes).forEach(function (name) {
+      var p = doc.layout && doc.layout[layoutKey(g, name)];
+      out[name] = p ? [p[0], p[1]] : [0, 0];
+    });
+    return out;
   }
 
   // ── A load test ────────────────────────────────────────────────────────────
@@ -757,7 +842,8 @@
     NAME_RE: NAME_RE, RESERVED: RESERVED, isName: isName, validate: validate,
     graphOrder: graphOrder, summarizeDoc: summarizeDoc,
     renameNode: renameNode, renamePort: renamePort, setPortType: setPortType, addPort: addPort,
-    removePort: removePort, setStatus: setStatus, setNote: setNote,
+    removePort: removePort, setStatus: setStatus, setNote: setNote, setGroup: setGroup,
+    FRAME: FRAME, groupOf: groupOf, frames: frames, positionsOf: positionsOf,
     split: split, layoutKey: layoutKey, uniqueName: uniqueName,
     typeKey: typeKey, fnv1a: fnv1a, hueOf: hueOf, portColor: portColor,
     shownLabel: shownLabel, SHOWN_LABEL_CHARS: SHOWN_LABEL_CHARS,
@@ -769,6 +855,7 @@
     readingOrder: readingOrder, nearestInDirection: nearestInDirection, portList: portList,
     clone: clone, moveNodes: moveNodes, addNode: addNode, addWiredNode: addWiredNode, removeNodes: removeNodes, removeWire: removeWire,
     connect: connect, stressDoc: stressDoc, mayPoll: mayPoll, pollVerdict: pollVerdict,
+    arrangeVerdict: arrangeVerdict, applyArrange: applyArrange,
   };
 
   if (typeof module !== 'undefined' && module.exports) module.exports = api;

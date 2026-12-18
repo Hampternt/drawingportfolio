@@ -83,7 +83,7 @@ pub fn is_slug(s: &str) -> bool {
 }
 
 /// Splits a wire end at its first `.`.
-fn split(r: &str) -> (&str, &str) {
+pub(crate) fn split(r: &str) -> (&str, &str) {
     r.split_once('.').unwrap_or((r, ""))
 }
 
@@ -193,6 +193,10 @@ fn validate_node(
     if n.get("note").is_some_and(|note| !note.is_string()) {
         errs.push(format!(r#"node {at}: "note" must be text"#));
     }
+    // A group names the frame a node is drawn in. Absent or empty is none.
+    if n.get("group").is_some_and(|group| !group.is_string()) {
+        errs.push(format!(r#"node {at}: "group" must be text"#));
+    }
     for side in ["in", "out"] {
         let Some(ports) = n.get(side) else { continue };
         let Some(ports) = ports.as_object() else {
@@ -249,6 +253,10 @@ pub struct Node {
     pub status: Option<String>,
     #[serde(default)]
     pub note: Option<String>,
+    /// The group the node is drawn in, framed with the rest of it. `None`
+    /// and `""` are both no group: use [`Node::group`].
+    #[serde(default, rename = "group")]
+    pub group_name: Option<String>,
     /// Read only for a blueprint. A machine may carry anything here.
     #[serde(default, deserialize_with = "crate::safe_json::option")]
     pub graph: Option<Value>,
@@ -256,6 +264,13 @@ pub struct Node {
     pub ins: IndexMap<String, String>,
     #[serde(default)]
     pub out: IndexMap<String, String>,
+}
+
+impl Node {
+    /// The node's group, or `None` when it has none (absent or empty).
+    pub fn group(&self) -> Option<&str> {
+        self.group_name.as_deref().filter(|g| !g.is_empty())
+    }
 }
 
 /// Parses and validates a plan's text. `Err` carries every problem found.
@@ -489,8 +504,11 @@ pub struct OutlineNode {
     pub outs: String,
     pub ins: String,
     pub note: String,
+    /// The node's group as written, or empty for none.
+    pub group: String,
     /// The node's one line in `outline.md`:
-    /// "feed [machine, done] out(page: Html → respond.body) in(req: Request) — note".
+    /// "feed [machine, done] out(page: Html → respond.body) in(req: Request) — note",
+    /// ending " [now]" when the node has a group.
     pub md: String,
 }
 
@@ -616,7 +634,7 @@ pub fn outline(doc: &Doc) -> Outline {
                         n.kind.clone()
                     };
                     let md = format!(
-                        "{name} [{kind}, {}] out({}) in({}){}",
+                        "{name} [{kind}, {}] out({}) in({}){}{}",
                         n.status.as_deref().unwrap_or("—"),
                         md_outs.join("; "),
                         md_ins.join(", "),
@@ -624,6 +642,11 @@ pub fn outline(doc: &Doc) -> Outline {
                             .as_deref()
                             .filter(|note| !note.is_empty())
                             .map(|note| format!(" — {}", one_line(note)))
+                            .unwrap_or_default(),
+                        // The group last, so a line without one reads as
+                        // the design's format does (decision 2026-12-13).
+                        n.group()
+                            .map(|g| format!(" [{}]", one_line(g)))
                             .unwrap_or_default()
                     );
                     OutlineNode {
@@ -643,6 +666,7 @@ pub fn outline(doc: &Doc) -> Outline {
                             ins.join(", ")
                         },
                         note: n.note.clone().unwrap_or_default(),
+                        group: n.group().unwrap_or_default().to_string(),
                     }
                 })
                 .collect();
@@ -850,6 +874,27 @@ pub fn node_size(name: &str, n: &Node, doc: &Doc) -> (f64, f64) {
     (w, ceil_u(raw))
 }
 
+/// Which side of a node a port is on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    In,
+    Out,
+}
+
+/// How far below its node's top edge, in u, a port's dot sits, as `portAt()`
+/// in `static/blueprint-model.js` puts it: the outputs are the first rows and
+/// the inputs follow. `None` if the node has no such port.
+///
+/// The arranger uses it to line a wire's two ends up. Nothing overlaps if it
+/// drifts from the canvas, so unlike [`node_size`] it has no fixture.
+pub fn port_offset(n: &Node, side: Side, port: &str) -> Option<f64> {
+    let row = match side {
+        Side::Out => n.out.get_index_of(port)?,
+        Side::In => n.out.len() + n.ins.get_index_of(port)?,
+    };
+    Some(BORDER + HEAD + PAD + row as f64 * ROW + ROW / 2.0)
+}
+
 // ── An AI's write: the layout stays the server's ────────────────────────────
 //
 // An AI never sees `layout` (the export leaves it out), so it cannot send a
@@ -859,7 +904,12 @@ pub fn node_size(name: &str, n: &Node, doc: &Doc) -> (f64, f64) {
 // - the stored layout is put back for every node that is still there;
 // - the position of a node that is gone is dropped;
 // - a node with no stored position (one the AI added, or renamed: layout is
-//   keyed by name) gets one, in a column to the right of its graph's boxes.
+//   keyed by name) gets one from the arranger (`blueprint_layout::place_new`,
+//   decision 2026-12-06): a graph with no placed box is arranged whole by its
+//   wires and groups; otherwise a new node whose group already has a frame
+//   goes under that group's lowest box, and the rest are arranged among
+//   themselves as one block beside the placed boxes. A placed box never
+//   moves: re-arranging the owner's boxes is the owner's Arrange button only.
 //
 // Everything else in the body is stored as the text it arrived as. Only the
 // top level is parsed, as in the export, so nothing inside `graphs` can be
@@ -870,8 +920,9 @@ pub fn node_size(name: &str, n: &Node, doc: &Doc) -> (f64, f64) {
 
 /// How far from the origin, in u, a stored position may be and still be
 /// built on. The editor's drag stays far inside it; a hand-written layout
-/// past it would make the column's arithmetic lose its precision.
-const MAX_POSITION: f64 = 100_000.0;
+/// past it would make the arranger's arithmetic lose its precision. The
+/// arranger keeps every corner it writes inside it.
+pub const MAX_POSITION: f64 = 100_000.0;
 
 /// A stored position the merge can build on: two numbers, each within
 /// [`MAX_POSITION`] of the origin. `None` and the node is placed again.
@@ -880,11 +931,6 @@ fn usable_position(text: &str) -> Option<(f64, f64)> {
     let fits = |v: f64| v.is_finite() && v.abs() <= MAX_POSITION;
     (fits(x) && fits(y)).then_some((x, y))
 }
-
-/// Space between the existing boxes and the column of new ones, in u.
-const PLACE_GAP_X: f64 = 3.0;
-/// Space between one new box and the next one under it, in u.
-const PLACE_GAP_Y: f64 = 2.0;
 
 /// The body of an AI's write, read and validated, `layout` already set aside.
 pub struct AiBody {
@@ -922,10 +968,38 @@ pub fn read_ai_body(text: &str) -> Result<AiBody, Vec<String>> {
 /// What [`merge_layout`] made: the text to store, and what it did on the way.
 pub struct Merged {
     pub text: String,
-    /// The layout keys ("graph/node") that were given a position, in order.
+    /// The layout keys ("graph/node") that were given a position, in
+    /// document order, graph by graph. The three lists below split it, and
+    /// `notes` reads those; this one is the tests' view of the whole order.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub placed: Vec<String>,
+    /// Placed by arranging a graph that had no placed box.
+    pub arranged: Vec<String>,
+    /// Placed under their group's lowest box, each with the group.
+    pub under_group: Vec<(String, String)>,
+    /// Placed as one block beside a graph's placed boxes.
+    pub beside: Vec<String>,
     /// How many stored positions belonged to nodes that are gone.
     pub dropped: usize,
+}
+
+/// The usable stored positions ([`usable_position`]) of graph `g`'s nodes in a
+/// plan's text, by node name, in the layout's order. A position whose node is
+/// not in `doc`, or that cannot be built on, is left out.
+pub fn graph_positions(text: &str, g: &str, doc: &Doc) -> IndexMap<String, (f64, f64)> {
+    let Some(graph) = doc.graphs.get(g) else {
+        return IndexMap::new();
+    };
+    stored_layout(text)
+        .into_iter()
+        .filter_map(|(key, pos)| {
+            let (kg, name) = key.split_once('/')?;
+            if kg != g || !graph.nodes.contains_key(name) {
+                return None;
+            }
+            Some((name.to_string(), usable_position(pos.get())?))
+        })
+        .collect()
 }
 
 /// The stored `layout`, each position kept as the text it was stored as.
@@ -942,13 +1016,8 @@ fn stored_layout(stored: &str) -> IndexMap<String, Box<RawValue>> {
 /// `stored` is the plan's text at the rev the write started from. The result
 /// is the body with a `layout` appended as its last key: the stored positions
 /// of the nodes that survive, in their stored order and as the bytes they
-/// were, then a position for each node that had none.
-///
-/// A new node goes in a column whose left edge is [`PLACE_GAP_X`] to the
-/// right of the widest reach of its graph's placed boxes, starting level with
-/// the topmost of them and stacking downward by each node's own height, so
-/// the new boxes overlap neither the old ones nor each other. In a graph with
-/// no placed box the column starts at the origin.
+/// were, then a position for each node that had none, graph by graph in
+/// document order, from [`crate::blueprint_layout::place_new`].
 pub fn merge_layout(body: AiBody, stored: &str) -> Merged {
     let AiBody { mut top, doc, .. } = body;
     let old = stored_layout(stored);
@@ -974,34 +1043,44 @@ pub fn merge_layout(body: AiBody, stored: &str) -> Merged {
         // rather than left where nothing can draw it.
     }
 
-    let mut placed = Vec::new();
+    let (mut placed, mut arranged, mut under_group, mut beside) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for (g, graph) in &doc.graphs {
-        // The right edge and the top of what is already placed in this graph.
-        let (mut right, mut top_y): (Option<f64>, Option<f64>) = (None, None);
-        for (name, node) in &graph.nodes {
-            let Some(pos) = layout.get(&format!("{g}/{name}")) else {
+        // What the arranger builds on: this graph's usable stored positions
+        // (only usable ones were kept above).
+        let kept: IndexMap<String, (f64, f64)> = graph
+            .nodes
+            .keys()
+            .filter_map(|name| {
+                let pos = layout.get(&format!("{g}/{name}"))?;
+                Some((name.clone(), usable_position(pos.get())?))
+            })
+            .collect();
+        let got = crate::blueprint_layout::place_new(&doc, g, &kept);
+        let mut corner: HashMap<String, (i64, i64)> = HashMap::new();
+        for (name, at) in got.arranged {
+            arranged.push(format!("{g}/{name}"));
+            corner.insert(name, at);
+        }
+        for (name, at, group) in got.under_group {
+            under_group.push((format!("{g}/{name}"), group));
+            corner.insert(name, at);
+        }
+        for (name, at) in got.beside {
+            beside.push(format!("{g}/{name}"));
+            corner.insert(name, at);
+        }
+        // Written in document order, as the editor would.
+        for name in graph.nodes.keys() {
+            let Some((x, y)) = corner.get(name) else {
                 continue;
             };
-            // Only usable positions were kept above.
-            let (x, y) = usable_position(pos.get()).unwrap_or((0.0, 0.0));
-            let edge = x + node_size(name, node, &doc).0;
-            right = Some(right.map_or(edge, |r: f64| r.max(edge)));
-            top_y = Some(top_y.map_or(y, |t: f64| t.min(y)));
-        }
-        let x = right.map_or(0.0, |r| r.ceil() + PLACE_GAP_X);
-        let mut y = top_y.map_or(0.0, f64::floor);
-        for (name, node) in &graph.nodes {
             let key = format!("{g}/{name}");
-            if layout.contains_key(&key) {
-                continue;
-            }
-            let at = format!("[{},{}]", x as i64, y as i64);
             layout.insert(
                 key.clone(),
-                RawValue::from_string(at).expect("two integers are JSON"),
+                RawValue::from_string(format!("[{x},{y}]")).expect("two integers are JSON"),
             );
             placed.push(key);
-            y += node_size(name, node, &doc).1 + PLACE_GAP_Y;
         }
     }
 
@@ -1010,6 +1089,9 @@ pub fn merge_layout(body: AiBody, stored: &str) -> Merged {
     Merged {
         text: serde_json::to_string(&top).expect("a map of raw JSON"),
         placed,
+        arranged,
+        under_group,
+        beside,
         dropped,
     }
 }
@@ -1287,6 +1369,29 @@ mod tests {
         assert_eq!(o.problems.len(), o.summary.dangling + o.summary.mismatch);
     }
 
+    /// A node's group ends its `outline.md` line, folded to one line like a
+    /// note; a node without one keeps the design's line as it was.
+    #[test]
+    fn test_outline_lines_end_with_the_nodes_group() {
+        let doc = parse(
+            r#"{"v":1,"root":"main","graphs":{"main":{"nodes":{"a":{"kind":"machine","status":"idea","group":"now","note":"read it"},"b":{"kind":"machine","group":"two\nlines\n## heading"},"c":{"kind":"machine","group":""},"d":{"kind":"machine"}},"wires":[]}}}"#,
+        )
+        .unwrap();
+        let o = outline(&doc);
+        let md: Vec<&str> = o.graphs[0].nodes.iter().map(|n| n.md.as_str()).collect();
+        assert_eq!(
+            md,
+            [
+                "a [machine, idea] out() in() — read it [now]",
+                "b [machine, —] out() in() [two lines ## heading]",
+                "c [machine, —] out() in()",
+                "d [machine, —] out() in()",
+            ]
+        );
+        assert_eq!(o.graphs[0].nodes[0].group, "now");
+        assert_eq!(o.graphs[0].nodes[2].group, "", "an empty group is none");
+    }
+
     #[test]
     fn test_export_drops_only_the_top_level_layout() {
         // A node may be called `layout`; only the top-level key goes.
@@ -1454,7 +1559,7 @@ mod tests {
     }
 
     #[test]
-    fn test_gone_nodes_lose_their_positions_and_new_ones_get_a_column_to_the_right() {
+    fn test_gone_nodes_lose_their_positions_and_new_ones_get_a_block_to_the_right() {
         // The AI drops `cache`, renames `render` to `paint` and adds two
         // machines, one of them tall.
         let body = r#"{"v":1,"root":"main","graphs":{"main":{"nodes":{"fetch":{"kind":"machine","in":{},"out":{"rows":"Vec<Row>"}},"paint":{"kind":"machine","in":{"rows":"Vec<Row>"},"out":{"html":"Html"}},"parse":{"kind":"machine","in":{"a":"A","b":"B","c":"C"},"out":{"d":"D"},"note":"a new one"},"store":{"kind":"machine"}},"wires":[["fetch.rows","paint.rows"]]}}}"#;
@@ -1472,20 +1577,28 @@ mod tests {
         let fetch = all.iter().find(|b| b.0 == "main/fetch").unwrap();
         let new: Vec<_> = all.iter().filter(|b| b.0 != "main/fetch").collect();
         for b in &new {
-            assert!(b.1 > fetch.1 + fetch.3, "{} is right of the rest", b.0);
-            assert_eq!(b.1, new[0].1, "{} is in the one column", b.0);
+            assert!(
+                b.1 >= fetch.1 + fetch.3 + crate::blueprint_layout::BESIDE_GAP,
+                "{} is right of the rest",
+                b.0
+            );
         }
         for (i, a) in all.iter().enumerate() {
             for b in &all[i + 1..] {
                 assert!(!overlap(a, b), "{} overlaps {}", a.0, b.0);
             }
         }
-        // The column starts level with the topmost box that stayed.
-        assert_eq!(new[0].2, 3.0);
+        // The block starts level with the topmost box that stayed, and is
+        // the arranger's: none of the three is wired to another of them, so
+        // they sit side by side in a row, in document order.
+        assert_eq!(m.beside, m.placed);
+        assert!(m.arranged.is_empty() && m.under_group.is_empty());
+        assert!(new.iter().all(|b| b.2 == 3.0), "{new:?}");
+        assert!(new[0].1 < new[1].1 && new[1].1 < new[2].1, "{new:?}");
     }
 
     #[test]
-    fn test_the_column_clears_the_widest_box_not_only_the_rightmost_corner() {
+    fn test_the_block_clears_the_widest_box_not_only_the_rightmost_corner() {
         // `wide` starts left of `far` but reaches further right.
         let stored = r#"{"v":1,"root":"main","graphs":{"main":{"nodes":{"wide":{"kind":"machine","in":{"payload":"HashMap<String, Vec<Option<Row>>>"}},"far":{"kind":"machine"}},"wires":[]}},"layout":{"main/wide":[10,0],"main/far":[12,20]}}"#;
         let body = r#"{"v":1,"root":"main","graphs":{"main":{"nodes":{"wide":{"kind":"machine","in":{"payload":"HashMap<String, Vec<Option<Row>>>"}},"far":{"kind":"machine"},"added":{"kind":"machine"}},"wires":[]}}}"#;
@@ -1499,15 +1612,20 @@ mod tests {
     }
 
     #[test]
-    fn test_each_graph_gets_its_own_column_and_an_empty_one_starts_at_the_origin() {
+    fn test_each_graph_is_placed_on_its_own_and_an_empty_one_is_arranged_from_the_origin() {
         let stored = r#"{"v":1,"root":"main","graphs":{"main":{"nodes":{"a":{"kind":"machine"}},"wires":[]}},"layout":{"main/a":[40,40],"gone/x":[1,1],"nonsense":[1,1]}}"#;
         let body = r#"{"v":1,"root":"main","graphs":{"main":{"nodes":{"a":{"kind":"machine"},"sub":{"kind":"blueprint","graph":"inner"}},"wires":[]},"inner":{"nodes":{"p":{"kind":"machine"},"q":{"kind":"machine"}},"wires":[]}}}"#;
         let (m, v) = merged(body, stored);
         assert_eq!(m.dropped, 2, "a key for no graph, and one that is no key");
+        // `inner` had no placed box: arranged whole, from the origin, its
+        // two unwired machines side by side.
         assert_eq!(v["layout"]["inner/p"], serde_json::json!([0, 0]));
-        assert_eq!(v["layout"]["inner/q"][0], 0);
-        assert!(v["layout"]["inner/q"][1].as_f64().unwrap() > 0.0);
+        assert_eq!(v["layout"]["inner/q"][1], 0);
+        assert!(v["layout"]["inner/q"][0].as_f64().unwrap() > 0.0);
+        assert_eq!(m.arranged, ["inner/p", "inner/q"]);
+        // `main` had one: the new node goes beside it.
         assert!(v["layout"]["main/sub"][0].as_f64().unwrap() > 49.0);
+        assert_eq!(m.beside, ["main/sub"]);
         let all = boxes(&m.text);
         for (i, a) in all.iter().enumerate() {
             for b in all[i + 1..].iter().filter(|b| b.0[..4] == a.0[..4]) {

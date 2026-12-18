@@ -36,7 +36,7 @@
 
 use crate::{
     blueprint_doc::{self, Outline, Summary},
-    db,
+    blueprint_layout, db,
     middleware::{db_unavailable, OptionalAdmin, OptionalOwner, RequireOwner},
     models::{
         BlueprintAuthor, BlueprintNameOutcome, BlueprintPlanSummary, BlueprintProject,
@@ -207,6 +207,8 @@ struct PlanTemplate {
     rev_url: String,
     /// Where the editor fetches the History tab from after a save.
     history_url: String,
+    /// Where the Arrange button posts the document to be laid out.
+    arrange_url: String,
     history: HistoryTemplate,
     summary: Summary,
     doc_json: String,
@@ -316,6 +318,7 @@ async fn plan_page(
             outline_url: format!("/blueprints/{pid}/{plid}/outline"),
             rev_url: format!("/blueprints/{pid}/{plid}/rev"),
             history_url: format!("/blueprints/{pid}/{plid}/history"),
+            arrange_url: format!("/api/blueprints/{pid}/{plid}/arrange"),
             history: history(&state, pid, plid, owner).await,
             summary: outline.summary,
             doc_json: script_safe(&plan.payload),
@@ -772,6 +775,131 @@ async fn revert_plan(
     }
 }
 
+#[derive(Deserialize)]
+struct ArrangeQuery {
+    graph: Option<String>,
+    /// The selection, as node names joined by commas (a name holds no comma,
+    /// [`blueprint_doc::is_name`]). Absent, empty, or naming every node: the
+    /// whole graph.
+    nodes: Option<String>,
+}
+
+/// The arrange route's answer. Serialized straight from the `IndexMap`, so
+/// the positions come in document order (a `serde_json::Map` would sort
+/// them, and the editor would add new layout keys in that order).
+#[derive(serde::Serialize)]
+struct Arranged {
+    graph: String,
+    layout: indexmap::IndexMap<String, [i64; 2]>,
+}
+
+/// `POST /api/blueprints/{project}/{plan}/arrange?graph=<g>&nodes=<a,b>`: the
+/// editor's **Arrange** button. The body is the editor's current document;
+/// the answer is graph `g`'s positions laid out by its wires and groups
+/// ([`blueprint_layout`]), `{ "graph": g, "layout": { "g/name": [x, y] } }`,
+/// keyed as the document's own `layout` is so the editor applies it with a
+/// plain assign. With `nodes` (the selection) only those are laid out, as one
+/// block beside the rest, which stays put; a name the graph does not have is
+/// a `400`.
+///
+/// It computes and writes nothing: no rev moves, no revision is written, and
+/// there is no `If-Match`. The editor applies the answer as one edit, and its
+/// own save carries it. `graph` defaults to the root; one the document does
+/// not have is a `400`. The block keeps the top-left corner the graph's boxes
+/// already had, so pressing Arrange does not throw the plan off the screen.
+///
+/// The refusals are the save's: the owner only, a plan that is not theirs a
+/// `404`, over 1 MB a `413`, a document that cannot be read a `400` naming
+/// every problem. The layout runs on the blocking pool: it is linear-ish in
+/// the plan, but a 1 MB plan is still real work for an async worker.
+async fn arrange_plan(
+    RequireOwner(owner): RequireOwner,
+    State(state): State<Arc<AppState>>,
+    Path((project, plan)): Path<(String, String)>,
+    Query(query): Query<ArrangeQuery>,
+    body: Bytes,
+) -> Response {
+    let (Some(pid), Some(plid)) = (path_id(&project), path_id(&plan)) else {
+        return not_found();
+    };
+    if body.len() > blueprint_doc::MAX_PAYLOAD {
+        return json_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            vec!["the plan is larger than 1 MB".into()],
+        );
+    }
+    match db::try_get_blueprint_plan(&state.pool, pid, plid, owner).await {
+        Ok(Some(_)) => {}
+        Ok(None) => return not_found(),
+        Err(e) => {
+            tracing::error!("arrange_plan: {e}");
+            return db_unavailable();
+        }
+    }
+    let Ok(text) = String::from_utf8(body.to_vec()) else {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            vec!["the plan is not UTF-8".into()],
+        );
+    };
+    let doc = match blueprint_doc::parse(&text) {
+        Ok(doc) => doc,
+        Err(errors) => return json_error(StatusCode::BAD_REQUEST, errors),
+    };
+    let graph = query.graph.unwrap_or_else(|| doc.root.clone());
+    if !doc.graphs.contains_key(&graph) {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            vec![format!("the plan has no graph \"{graph}\"")],
+        );
+    }
+    let chosen: Vec<String> = query
+        .nodes
+        .as_deref()
+        .unwrap_or("")
+        .split(',')
+        .filter(|n| !n.is_empty())
+        .map(str::to_string)
+        .collect();
+    let nodes = &doc.graphs[&graph].nodes;
+    if let Some(stray) = chosen.iter().find(|n| !nodes.contains_key(n.as_str())) {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            vec![format!("graph \"{graph}\" has no node \"{stray}\"")],
+        );
+    }
+    let laid_out = tokio::task::spawn_blocking(move || {
+        let current = blueprint_doc::graph_positions(&text, &graph, &doc);
+        let chosen: std::collections::HashSet<&str> = chosen.iter().map(String::as_str).collect();
+        let all = &doc.graphs[&graph].nodes;
+        let arranged = if chosen.is_empty() || chosen.len() == all.len() {
+            blueprint_layout::arrange_whole(&doc, &graph, &current)
+        } else {
+            // Everything not chosen stays where the canvas draws it: its
+            // position, or the origin for a node that has none.
+            let rest: indexmap::IndexMap<String, (f64, f64)> = all
+                .keys()
+                .filter(|n| !chosen.contains(n.as_str()))
+                .map(|n| (n.clone(), current.get(n).copied().unwrap_or((0.0, 0.0))))
+                .collect();
+            blueprint_layout::arrange(&doc, &graph, &rest)
+        };
+        let layout = arranged
+            .into_iter()
+            .map(|(name, (x, y))| (format!("{graph}/{name}"), [x, y]))
+            .collect();
+        Arranged { graph, layout }
+    })
+    .await;
+    match laid_out {
+        Ok(answer) => (StatusCode::OK, Json(answer)).into_response(),
+        Err(e) => {
+            tracing::error!("arrange_plan: the layout did not finish: {e}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/blueprints", get(index).post(create_project))
@@ -794,6 +922,11 @@ pub fn router() -> Router<Arc<AppState>> {
         .route(
             "/api/blueprints/{project}/{plan}/revert/{rev}",
             post(revert_plan),
+        )
+        .route(
+            "/api/blueprints/{project}/{plan}/arrange",
+            // As the save: a little over the cap, for the JSON 413.
+            post(arrange_plan).layer(DefaultBodyLimit::max(blueprint_doc::MAX_PAYLOAD + 1024)),
         )
         .route(
             "/api/blueprints/{project}/{plan}",
@@ -1044,6 +1177,11 @@ mod tests {
         // Read-only: no form, no edit control, no owner data.
         assert!(!html.contains("<form"), "the demo carries a form");
         assert!(!html.contains("data-bp-action=\"add\""));
+        assert!(!html.contains("data-bp-action=\"arrange\""));
+        assert!(
+            !html.contains("data-arrange="),
+            "the demo has nowhere to arrange"
+        );
         assert!(!html.contains("bp-rail"));
         assert!(
             !html.contains("drawingportfolio</"),
@@ -1193,6 +1331,15 @@ mod tests {
             "the rail marks the open plan"
         );
         assert!(html.contains("<title>request-flow · Blueprints</title>"));
+        // The Arrange button, the URL it posts to, and the script that reads
+        // both.
+        assert!(html.contains(r#"data-bp-action="arrange""#));
+        assert!(html.contains(&format!(
+            r#"data-arrange="/api/blueprints/{}/{}/arrange""#,
+            w.pid, w.plid
+        )));
+        const APP: &str = include_str!("../../static/blueprint-app.js");
+        assert!(APP.contains("dataset.arrange") && APP.contains(r#"[data-bp-action="arrange"]"#));
     }
 
     // ── Writes ──────────────────────────────────────────────────────────────
@@ -2070,5 +2217,239 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         let (status, _, _) = send(&w.app, get(&format!("{page}/outline"), Some(OWNER))).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    // ── Arrange: the layout, computed and not saved ─────────────────────────
+
+    fn arrange_req(uri: &str, cookie: Option<&str>, body: &str) -> Request<Body> {
+        let mut b = Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("content-type", "application/json");
+        if let Some(c) = cookie {
+            b = b.header("cookie", c);
+        }
+        b.body(Body::from(body.to_string())).unwrap()
+    }
+
+    /// The plan's rev, payload and revision count: what "nothing written"
+    /// compares.
+    async fn untouched(w: &World) -> (i64, String, usize) {
+        let plan = db::get_blueprint_plan(&w.pool, w.pid, w.plid, w.owner)
+            .await
+            .unwrap();
+        let revisions = db::list_blueprint_revisions(&w.pool, w.pid, w.plid, w.owner)
+            .await
+            .len();
+        (plan.rev, plan.payload, revisions)
+    }
+
+    #[tokio::test]
+    async fn test_arrange_answers_every_node_of_the_graph_and_writes_nothing() {
+        let w = world().await;
+        let before = untouched(&w).await;
+        let uri = format!("/api/blueprints/{}/{}/arrange", w.pid, w.plid);
+        let (status, _, body) = send(&w.app, arrange_req(&uri, Some(OWNER), DEMO_PLAN)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let answer = json(&body);
+        assert_eq!(answer["graph"], "main", "the root by default");
+        let doc = blueprint_doc::parse(DEMO_PLAN).unwrap();
+        let keys: Vec<String> = answer["layout"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        let mut want: Vec<String> = doc.graphs["main"]
+            .nodes
+            .keys()
+            .map(|n| format!("main/{n}"))
+            .collect();
+        // serde_json's Map may sort; the raw body keeps document order.
+        let at = |k: &str| body.find(&format!("\"{k}\"")).unwrap();
+        assert!(
+            want.windows(2).all(|p| at(&p[0]) < at(&p[1])),
+            "positions in document order: {body}"
+        );
+        want.sort();
+        let mut got = keys.clone();
+        got.sort();
+        assert_eq!(got, want, "one position per node of the graph");
+        for (k, p) in answer["layout"].as_object().unwrap() {
+            let xy = p.as_array().unwrap();
+            assert!(xy.len() == 2 && xy.iter().all(|v| v.is_i64()), "{k}: {p}");
+        }
+        // The block keeps the corner the graph's boxes had.
+        let current = blueprint_doc::graph_positions(DEMO_PLAN, "main", &doc);
+        let floor_min = |v: Vec<f64>| v.into_iter().fold(f64::INFINITY, f64::min).floor() as i64;
+        let corner = (
+            floor_min(current.values().map(|p| p.0).collect()),
+            floor_min(current.values().map(|p| p.1).collect()),
+        );
+        let laid: Vec<(i64, i64)> = answer["layout"]
+            .as_object()
+            .unwrap()
+            .values()
+            .map(|p| (p[0].as_i64().unwrap(), p[1].as_i64().unwrap()))
+            .collect();
+        assert_eq!(
+            (
+                laid.iter().map(|p| p.0).min().unwrap(),
+                laid.iter().map(|p| p.1).min().unwrap()
+            ),
+            corner
+        );
+        // Another graph, by name.
+        let (status, _, body) = send(
+            &w.app,
+            arrange_req(&format!("{uri}?graph=db"), Some(OWNER), DEMO_PLAN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let answer = json(&body);
+        assert_eq!(answer["graph"], "db");
+        assert_eq!(
+            answer["layout"].as_object().unwrap().len(),
+            doc.graphs["db"].nodes.len()
+        );
+        assert!(answer["layout"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .all(|k| k.starts_with("db/")));
+        assert_eq!(untouched(&w).await, before, "nothing was written");
+    }
+
+    /// With a selection, only the selected nodes come back, as one block
+    /// right of every other box; the rest stays put. A name the graph does not
+    /// have is a 400, and naming every node is the whole graph.
+    #[tokio::test]
+    async fn test_arrange_with_a_selection_answers_only_the_selection_beside_the_rest() {
+        let w = world().await;
+        let before = untouched(&w).await;
+        let uri = format!("/api/blueprints/{}/{}/arrange", w.pid, w.plid);
+        let doc = blueprint_doc::parse(DEMO_PLAN).unwrap();
+        let names: Vec<&String> = doc.graphs["main"].nodes.keys().collect();
+        let (a, b) = (names[0].as_str(), names[1].as_str());
+        let (status, _, body) = send(
+            &w.app,
+            arrange_req(&format!("{uri}?nodes={a},{b}"), Some(OWNER), DEMO_PLAN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let answer = json(&body);
+        let layout = answer["layout"].as_object().unwrap();
+        let mut keys: Vec<&String> = layout.keys().collect();
+        keys.sort();
+        let mut want = [format!("main/{a}"), format!("main/{b}")];
+        want.sort();
+        assert_eq!(keys, want.iter().collect::<Vec<_>>());
+        // Right of every box that was not chosen.
+        let current = blueprint_doc::graph_positions(DEMO_PLAN, "main", &doc);
+        let reach = current
+            .iter()
+            .filter(|(n, _)| n.as_str() != a && n.as_str() != b)
+            .map(|(n, p)| p.0 + blueprint_doc::node_size(n, &doc.graphs["main"].nodes[n], &doc).0)
+            .fold(f64::MIN, f64::max);
+        for (k, p) in layout {
+            assert!(
+                p[0].as_f64().unwrap() >= reach,
+                "{k} at {p} is not right of the rest"
+            );
+        }
+        // A stray name.
+        let (status, _, body) = send(
+            &w.app,
+            arrange_req(&format!("{uri}?nodes={a},nope"), Some(OWNER), DEMO_PLAN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body.contains(r#"has no node \"nope\""#), "{body}");
+        // Every node named: the whole graph, as with none.
+        let every = names
+            .iter()
+            .map(|n| n.as_str())
+            .collect::<Vec<_>>()
+            .join(",");
+        let (_, _, whole) = send(&w.app, arrange_req(&uri, Some(OWNER), DEMO_PLAN)).await;
+        let (_, _, all) = send(
+            &w.app,
+            arrange_req(&format!("{uri}?nodes={every}"), Some(OWNER), DEMO_PLAN),
+        )
+        .await;
+        assert_eq!(all, whole);
+        assert_eq!(untouched(&w).await, before, "nothing was written");
+    }
+
+    #[tokio::test]
+    async fn test_arrange_is_refused_to_everyone_but_the_owner() {
+        let w = world().await;
+        let before = untouched(&w).await;
+        let uri = format!("/api/blueprints/{}/{}/arrange", w.pid, w.plid);
+        // No session: the login answer, never the handler.
+        let (status, location, _) = send(&w.app, arrange_req(&uri, None, DEMO_PLAN)).await;
+        assert_eq!(
+            (status, location.as_str()),
+            (StatusCode::SEE_OTHER, "/admin/login")
+        );
+        for cookie in [ADMIN, MEMBER] {
+            let (status, _, body) = send(&w.app, arrange_req(&uri, Some(cookie), DEMO_PLAN)).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{cookie}");
+            assert!(!body.contains("layout"), "{cookie} got a layout");
+        }
+        // The owner, at a plan that is not there or not under that project.
+        let BlueprintNameOutcome::Done(other) =
+            db::create_blueprint_project(&w.pool, w.owner, "other").await
+        else {
+            panic!()
+        };
+        for wrong in [
+            format!("/api/blueprints/{}/999999/arrange", w.pid),
+            format!("/api/blueprints/{other}/{}/arrange", w.plid),
+            "/api/blueprints/abc/1/arrange".to_string(),
+        ] {
+            let (status, _, _) = send(&w.app, arrange_req(&wrong, Some(OWNER), DEMO_PLAN)).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{wrong}");
+        }
+        assert_eq!(untouched(&w).await, before, "nothing was written");
+    }
+
+    #[tokio::test]
+    async fn test_arrange_refuses_what_a_save_refuses_and_an_unknown_graph() {
+        let w = world().await;
+        let before = untouched(&w).await;
+        let uri = format!("/api/blueprints/{}/{}/arrange", w.pid, w.plid);
+        let bad = r#"{"v":1,"root":"main","graphs":{"main":{"nodes":{"a":{"kind":"source"},"b":{"kind":"machine","status":"blocked"}},"wires":[["a","b.x"]]}}}"#;
+        let (status, _, body) = send(&w.app, arrange_req(&uri, Some(OWNER), bad)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(json(&body)["errors"].as_array().unwrap().len(), 3, "{body}");
+        let (status, _, _) = send(&w.app, arrange_req(&uri, Some(OWNER), "{ not json")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _, body) = send(
+            &w.app,
+            arrange_req(&format!("{uri}?graph=nope"), Some(OWNER), DEMO_PLAN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(json(&body)["errors"][0].as_str().unwrap().contains("nope"));
+        let huge = format!(r#"{{"pad":"{}"}}"#, "x".repeat(blueprint_doc::MAX_PAYLOAD));
+        let (status, _, body) = send(&w.app, arrange_req(&uri, Some(OWNER), &huge)).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(json(&body)["errors"][0].as_str().unwrap().contains("1 MB"));
+        assert_eq!(untouched(&w).await, before, "nothing was written");
+    }
+
+    #[tokio::test]
+    async fn test_a_deeply_nested_arrange_is_refused() {
+        use crate::safe_json::testkit::{deep, nested_reserved};
+        let w = world().await;
+        let uri = format!("/api/blueprints/{}/{}/arrange", w.pid, w.plid);
+        for x in [deep(5000), nested_reserved(150)] {
+            let doc = format!(
+                r#"{{"v":1,"root":"main","graphs":{{"main":{{"nodes":{{}},"wires":[]}}}},"x":{x}}}"#
+            );
+            let (status, _, _) = send(&w.app, arrange_req(&uri, Some(OWNER), &doc)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+        }
     }
 }

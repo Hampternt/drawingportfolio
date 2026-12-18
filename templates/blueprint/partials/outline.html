@@ -19,6 +19,7 @@
           <strong class="bp-outline__name">{{ n.name }}</strong>
           <span class="bp-badge bp-badge--{{ n.status_class }}">{{ n.status }}</span>
           <span class="bp-outline__kind">{{ n.kind }}</span>
+          {% if !n.group.is_empty() %}<span class="bp-outline__group">[{{ n.group }}]</span>{% endif %}
         </span>
         <span class="bp-outline__ports">out: {{ n.outs }}</span>
         <span class="bp-outline__ports">in: {{ n.ins }}</span>

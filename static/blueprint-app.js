@@ -25,6 +25,9 @@
     return parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
   }
 
+  // The parts of a port row a wire starts from.
+  var PORT_PARTS = '.bp-port__dot, .bp-port__name, .bp-port__type';
+
   function isField(t) {
     return t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable);
   }
@@ -139,13 +142,28 @@
     function step(from, to, word) {
       if (!editable) return;
       if (!from.length) { announce('Nothing to ' + word + '.'); return; }
+      var before = M.positionsOf(doc, G);
       to.push(JSON.stringify(doc));
       doc = JSON.parse(from.pop());
       arrowRunAt = 0;
       selWire = null; // a position in the wire list, which undo can reshuffle
       rerender();
+      glideFrom(before);
       changed();
       announce(word === 'undo' ? 'Undone.' : 'Redone.');
+    }
+
+    // ── Glide ────────────────────────────────────────────────────────────────
+    // Boxes that an Arrange, an Undo or a Redo moved glide to their new place
+    // over about 200 ms, or jump there when the system asks for less motion.
+    // The document already holds the new corners; only the drawing glides
+    // (the view's own geometry), so a save never sees a half-way position.
+    function reducedMotion() {
+      return !!(root.matchMedia && root.matchMedia('(prefers-reduced-motion: reduce)').matches);
+    }
+
+    function glideFrom(before, done) {
+      v.glide(before, reducedMotion() ? 0 : 200, done);
     }
 
     // ── View ─────────────────────────────────────────────────────────────────
@@ -298,6 +316,8 @@
 
     function onDown(e) {
       if (drag) return;
+      // A press ends a glide at once: what it lands on is where it ends.
+      v.stopGlide();
       rect = viewport.getBoundingClientRect();
       var p = local(e);
       // Keys follow the pointer into the canvas, whatever had focus before.
@@ -318,17 +338,20 @@
       if (e.button !== 0) return;
 
       var nodeEl = target.closest('.bp-node');
-      var portEl = target.closest('.bp-port');
+      // Only the parts of a port row that look like a port start a wire: the
+      // dot (with its 2.75u target) and the name and type text. The rest of
+      // the row is the machine's, like its header.
+      var partEl = target.closest(PORT_PARTS);
+      var portEl = partEl && partEl.closest('.bp-port');
       var wireEl = target.closest('.bp-wire');
       if (nodeEl && portEl && editable) {
         e.preventDefault();
         var from = { node: nodeEl.dataset.node, side: portEl.dataset.side, port: portEl.dataset.port };
         var xy = M.portXY(v.geo(), from.node, from.side, from.port);
         from.x = xy[0]; from.y = xy[1];
-        kbWire = null;
-        v.mark('from', from);
-        v.setGhost(from, xy);
-        beginDrag(e, { mode: 'wire', s: p, from: from, target: null });
+        // Not a wire yet: it becomes one once the pointer moves (see tick()).
+        // Let go before that, it is a click on the machine.
+        beginDrag(e, { mode: 'port', s: p, from: from, target: null, shift: e.shiftKey });
         return;
       }
       if (nodeEl) {
@@ -399,6 +422,13 @@
         syncGhost();
         return;
       }
+      if (drag.mode === 'port') {
+        // The same 0.25u a right-drag and a box select wait for.
+        if (Math.hypot(p[0] - drag.s[0], p[1] - drag.s[1]) <= 0.25 * U) return;
+        drag.mode = 'wire';
+        kbWire = null;
+        v.mark('from', drag.from);
+      }
       if (drag.mode === 'wire') {
         var w = M.toWorld(view, U, p[0], p[1]);
         var want = drag.from.side === 'out' ? 'in' : 'out';
@@ -431,6 +461,16 @@
       drag = null;
       if (e && viewport.hasPointerCapture(d.pointerId)) viewport.releasePointerCapture(d.pointerId);
       viewport.classList.remove('is-panning');
+      if (d.mode === 'port') {
+        // A press on a port that never moved: select the machine, as a click
+        // anywhere else on it does. It opens nothing.
+        if (cancelled) return;
+        var name = d.from.node;
+        if (!doc.graphs[G].nodes[name]) return;
+        if (d.shift && sel.has(name)) { sel.delete(name); if (primary === name) primary = null; updateSel(); }
+        else selectOnly(name, d.shift);
+        return;
+      }
       if (d.mode === 'wire') {
         // The drop is judged where the pointer let go, not at the last frame.
         if (!cancelled && e) {
@@ -485,11 +525,32 @@
       zoomBy(Math.exp(-dy * 0.0015), local(e));
     }
 
+    // The first press of a double-click puts pointer capture on the viewport,
+    // so the dblclick arrives with the viewport as its target. What was
+    // double-clicked is asked of the point instead.
     function onDouble(e) {
-      if (!editable || e.target.closest('.bp-node') || e.target.closest('.bp-wire')) return;
-      rect = viewport.getBoundingClientRect();
-      var p = local(e);
-      addMachineAt(M.toWorld(view, U, p[0], p[1]));
+      if (!editable) return;
+      var t = document.elementFromPoint(e.clientX, e.clientY);
+      if (!t || !viewport.contains(t) || t.closest('.bp-wire')) return;
+      var nodeEl = t.closest('.bp-node');
+      if (!nodeEl) {
+        rect = viewport.getBoundingClientRect();
+        var p = local(e);
+        addMachineAt(M.toWorld(view, U, p[0], p[1]));
+        return;
+      }
+      // A machine: never a new one on top of it. Open the field for the part
+      // that was double-clicked.
+      e.preventDefault();
+      var name = nodeEl.dataset.node;
+      if (!doc.graphs[G].nodes[name] || !insp) return;
+      if (primary !== name || sel.size !== 1) selectOnly(name);
+      var portEl = t.closest('.bp-port');
+      var hit = { part: 'name' };
+      if (portEl && t.closest('.bp-port__name')) hit = { part: 'port-name', side: portEl.dataset.side, port: portEl.dataset.port };
+      else if (portEl && t.closest('.bp-port__type')) hit = { part: 'port-type', side: portEl.dataset.side, port: portEl.dataset.port };
+      else if (t.closest('.bp-node__note')) hit = { part: 'note' };
+      insp.focusField(name, hit);
     }
 
     // ── Keyboard ─────────────────────────────────────────────────────────────
@@ -554,6 +615,7 @@
 
       if (k === 'Escape') {
         if (drag && drag.mode === 'wire') { endDrag(null, true); announce('Wire cancelled.'); }
+        else if (drag && drag.mode === 'port') endDrag(null, true);
         else if (kbWire) cancelKeyboardWire();
         else if (sel.size || selWire !== null || focusPort) { clearSelection(); viewport.focus({ preventScroll: true }); }
         else { var first = rootEl.querySelector('.bp-toolbar button'); if (first) first.focus(); }
@@ -633,6 +695,7 @@
         case '<': follow(false); break;
         case 'w': case 'W': if (!editable) return; startKeyboardWire(); break;
         case 'a': case 'A': if (!editable) return; addMachineAt(M.toWorld(view, U, centre()[0], centre()[1])); break;
+        case 'l': case 'L': if (!editable) return; arrange(); break;
         case 'Delete': case 'Backspace': if (!editable) return; deleteSelection(); break;
         default: return;
       }
@@ -1078,6 +1141,98 @@
       announce: announce,
     };
 
+    // ── Arrange ──────────────────────────────────────────────────────────────
+    // Posts the document to the server's arranger and applies the positions
+    // it answers as one edit: one undo step, saved like a drag, the boxes
+    // gliding there. With machines selected, only those are laid out, beside
+    // the rest. The question writes nothing, so it does not wait for the save
+    // queue; instead an answer lands only if the document is still exactly
+    // what was sent and the tab still edits (arrangeVerdict). One question at
+    // a time.
+    var arrangeUrl = editable ? (rootEl.dataset.arrange || '') : '';
+    var arrangeBtn = rootEl.querySelector('[data-bp-action="arrange"]');
+    var arranging = false, arrangeNoteTimer = 0;
+    var arrangeLabel = arrangeBtn ? arrangeBtn.innerHTML : '';
+
+    // The button's own words: "Arranging…" while asked, a short refusal for
+    // a few seconds after a failure (the reason is spoken and in its title).
+    function arrangeNote(text, why) {
+      if (!arrangeBtn || gone) return;
+      clearTimeout(arrangeNoteTimer);
+      arrangeBtn.setAttribute('aria-busy', text === 'Arranging…' ? 'true' : 'false');
+      if (!text) { arrangeBtn.innerHTML = arrangeLabel; arrangeBtn.title = 'Lay the graph out by its wires, or only the selected machines, beside the rest (L)'; return; }
+      arrangeBtn.textContent = text;
+      if (why) arrangeBtn.title = why;
+      if (text !== 'Arranging…') arrangeNoteTimer = setTimeout(function () { arrangeNote(''); }, 4000);
+    }
+
+    function arrangeFailed(why) {
+      arrangeNote('Not arranged', why);
+      announce('Not arranged: ' + why);
+    }
+
+    function arrange() {
+      if (!editable || paused || gone || reverting || drag || !arrangeUrl) return;
+      if (arranging) { announce('Still arranging.'); return; }
+      var all = Object.keys(doc.graphs[G].nodes);
+      if (!all.length) { announce('Nothing to arrange.'); return; }
+      var errs = M.validate(doc);
+      if (errs.length) { arrangeFailed(errs[0]); return; }
+      // The selection, when it is some of the graph and not all of it. Names
+      // hold no comma (NAME_RE), so a comma joins them.
+      var picked = Array.from(sel).filter(function (n) { return doc.graphs[G].nodes[n]; });
+      var some = picked.length > 0 && picked.length < all.length;
+      var query = '?graph=' + encodeURIComponent(G) + (some ? '&nodes=' + picked.map(encodeURIComponent).join(',') : '');
+      // A request line past a few kB may be refused on the way; a selection
+      // that large is better arranged whole.
+      if (query.length > 6000) { arrangeFailed('too many machines selected: select fewer, or none to arrange the whole graph'); return; }
+      var sent = JSON.stringify(doc);
+      arranging = true;
+      arrangeNote('Arranging…');
+      fetch(arrangeUrl + query, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: sent,
+      }).then(function (res) {
+        return res.json().catch(function () { return null; }).then(function (j) { return { res: res, j: j }; });
+      }).then(function (r) {
+        arranging = false;
+        if (gone) return;
+        var res = r.res, j = r.j;
+        if (res.redirected || res.status === 401) { arrangeFailed('signed out — sign in again in another tab'); return; }
+        if (res.status === 404) { arrangeFailed('this plan no longer exists'); return; }
+        if (!res.ok || !j || !j.layout) {
+          arrangeFailed((j && j.errors && j.errors[0]) || 'the server could not lay it out');
+          return;
+        }
+        // A field still being typed in commits only on `change`, and the
+        // redraw below rebuilds the inspector, which would drop its text.
+        // Commit it first, as the poll does: if it changed the plan, the
+        // answer is stale and dropped below.
+        commitFocused();
+        var state = { editable: editable, paused: paused, reverting: reverting, gone: gone, drag: !!drag };
+        if (!M.arrangeVerdict(state, sent, JSON.stringify(doc))) {
+          arrangeNote('');
+          announce('The plan changed while it was being arranged, so nothing moved. Press Arrange again.');
+          return;
+        }
+        var before = M.positionsOf(doc, G), moved = 0;
+        var err = edit(function (work) { moved = M.applyArrange(work, G, j.layout); return ''; });
+        arrangeNote('');
+        if (err) { arrangeFailed(err); return; }
+        if (!moved) { announce('Already arranged.'); return; }
+        // A selection lands beside the rest, where the owner is looking; the
+        // whole graph may change shape, so it is fitted once it has landed.
+        glideFrom(before, function () { if (!some && !gone) fit(); });
+        var n = some ? picked.length : all.length;
+        announce('Arranged ' + n + (n === 1 ? ' machine' : ' machines') + '. Ctrl + Z to undo.');
+      }).catch(function () {
+        arranging = false;
+        if (!gone) arrangeFailed('the server did not answer');
+      });
+    }
+
     // ── Toolbar ──────────────────────────────────────────────────────────────
     var actions = {
       fit: fit,
@@ -1088,6 +1243,7 @@
       actions.undo = function () { step(undo, redo, 'undo'); };
       actions.redo = function () { step(redo, undo, 'redo'); };
       actions.add = function () { addMachineAt(M.toWorld(view, U, centre()[0], centre()[1])); };
+      actions.arrange = arrange;
     }
     rootEl.querySelectorAll('[data-bp-action]').forEach(function (b) {
       var act = actions[b.dataset.bpAction];
@@ -1122,6 +1278,8 @@
         gone = true;
         clearTimeout(saveTimer);
         clearInterval(pollTimer);
+        clearTimeout(arrangeNoteTimer);
+        v.stopGlide();
       },
       attached: function () { return rootEl.isConnected; },
       poll: poll,

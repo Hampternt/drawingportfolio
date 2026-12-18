@@ -1,5 +1,5 @@
 // Blueprints: the editor's side of the page. The inspector beside the canvas
-// (name, ports, type labels, status, note) and the add-node box a wire dropped
+// (name, ports, type labels, status, group, note) and the add-node box a wire dropped
 // on empty grid opens. Edit mode only.
 //
 // Neither touches the document itself. Every change goes through api.edit(fn)
@@ -31,6 +31,7 @@
     var current = null;   // the machine shown
     var error = '';       // the last refusal, until the next edit succeeds
     var focusNext = null; // a field to focus after the next build, by data-key
+    var selectNext = false; // and whether to select its text once focused
     var pending = false;
 
     // Builds wait one turn. A field commits on `change`, which fires before
@@ -156,11 +157,13 @@
     function build() {
       var had = box.contains(document.activeElement) ? document.activeElement.dataset.key : null;
       var want = focusNext || had;
+      var selectIt = selectNext && !!focusNext;
       focusNext = null;
+      selectNext = false;
       box.replaceChildren();
       var n = current && nodes()[current];
       if (!n) {
-        box.appendChild(el('p', 'bp-inspector__none', 'Select a machine on the canvas to edit its name, ports, status and note.'));
+        box.appendChild(el('p', 'bp-inspector__none', 'Select a machine on the canvas to edit its name, ports, status, group and note.'));
         return;
       }
       var name = current;
@@ -226,6 +229,25 @@
       statusRow.appendChild(seg);
       form.appendChild(statusRow);
 
+      // The group names the frame the machine is drawn in. Empty is none.
+      var groupRow = el('div', 'bp-insp__row');
+      groupRow.appendChild(label('Group', 'bp-insp-group'));
+      var gi = field('group', 'input', 'bp-insp__input');
+      gi.id = 'bp-insp-group';
+      gi.value = n.group || '';
+      gi.spellcheck = false;
+      gi.autocomplete = 'off';
+      gi.placeholder = 'none';
+      gi.addEventListener('change', function () {
+        var to = gi.value.trim();
+        if (to === (n.group || '')) return;
+        var err = commit(function (d) { return M.setGroup(d, api.graph(), name, to); });
+        if (!err) api.announce(to ? name + ' is in group ' + to + '. Arrange puts it in that frame.' : name + ' is in no group.');
+      });
+      groupRow.appendChild(gi);
+      groupRow.appendChild(el('p', 'bp-insp__hint', 'Machines of one group are drawn in a labelled frame; Arrange sets the groups side by side.'));
+      form.appendChild(groupRow);
+
       portGroup(form, n, 'out', checks);
       portGroup(form, n, 'in', checks);
 
@@ -253,7 +275,10 @@
       box.appendChild(form);
       if (want) {
         var f = box.querySelector('[data-key="' + want + '"]');
-        if (f) f.focus({ preventScroll: true });
+        if (f) {
+          f.focus({ preventScroll: true });
+          if (selectIt && f.select) f.select();
+        }
       }
     }
 
@@ -269,6 +294,25 @@
         current = name;
         error = '';
         if (name) setTab('inspect');
+        schedule();
+      },
+      // A machine was double-clicked on the canvas: show it on the Inspect tab
+      // with the field for the part that was hit focused and its text
+      // selected. `hit.part` is name, port-name, port-type or note; a port
+      // carries its side and name. The field keys stay this file's business.
+      focusField: function (name, hit) {
+        var n = name && nodes()[name];
+        if (!n) return;
+        var key = 'name';
+        if (hit && hit.part === 'note') key = 'note';
+        else if (hit && (hit.part === 'port-name' || hit.part === 'port-type')) {
+          var i = Object.keys(n[hit.side] || {}).indexOf(hit.port);
+          if (i >= 0) key = 'port-' + hit.side + '-' + i + (hit.part === 'port-name' ? '-name' : '-type');
+        }
+        if (name !== current) { current = name; error = ''; }
+        setTab('inspect');
+        focusNext = key;
+        selectNext = true;
         schedule();
       },
       // The document changed: draw the same machine again from it.
